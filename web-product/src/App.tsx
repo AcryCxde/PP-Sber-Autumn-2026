@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, CtfApi, recoverRejectedOperation, assertDraftCurrent, draftStorageChanged } from "./api.ts";
 import { FacilitatorQuestions } from "./FacilitatorQuestions.tsx";
+import { CsvSkillPanel } from "./CsvSkillPanel.tsx";
+import { csvSkillTarget } from "./csvSkill.ts";
 import {
   IDENTITY,
   KEY,
@@ -737,6 +739,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
       .filter((a) => a.documentId === activeDocument?.documentId)
       .sort((a, b) => b.version - a.version) || [];
   const a = versions.find((a) => a.id === artifactId) || versions[0];
+  const skillTarget = !sample && p && a ? csvSkillTarget(p, a) : undefined;
   const answerDraft = p?.answerDraft?.questionId === run?.question?.id
     ? p?.answerDraft?.answers || (p?.answerDraft?.text && run?.question?.questions.length === 1
       ? { [run.question.questions[0].text]: { selected: [], custom: p.answerDraft.text } } : {}) : {};
@@ -2205,6 +2208,13 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                     </button>
                                   ) : null}
                                 </div>
+                                {skillTarget ? (
+                                  <CsvSkillPanel
+                                    key={`${skillTarget.projectId}/${skillTarget.runId}/${skillTarget.artifactId}/v${skillTarget.version}`}
+                                    api={api} target={skillTarget} saved={a.saved} approved={approved(p, a)} hasFile={Boolean(a.file)}
+                                    blocked={block || Boolean(p.pending)}
+                                  />
+                                ) : null}
                                 {!sample ? (
                                   <p className="helper">
                                     Для доработки напишите замечание в диалоге. Новая

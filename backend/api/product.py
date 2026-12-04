@@ -29,6 +29,7 @@ from backend.models import (
     Conversation,
     Message,
     ProductRun,
+    ProductSkill,
     Project,
     ProjectFile,
     ProjectRun,
@@ -50,6 +51,7 @@ from backend.product import (
     rework_prompt,
 )
 from backend.repository import RunAcceptanceError, accept_run_in_transaction
+from backend.skill_package import SKILL_NAME, SkillRules, build_skill_zip
 from backend.storage import StorageError
 
 
@@ -57,6 +59,7 @@ router = APIRouter(prefix="/api/v2", tags=["product"])
 
 IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key", max_length=64)]
 STAGE_ID = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+SKILL_ROUTE = "/projects/{project_id}/runs/{run_id}/artifacts/{artifact_id}/skill"
 
 
 class StageBody(BaseModel):
@@ -735,3 +738,121 @@ async def download_zip(
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="coreteams-{name}-v{document.version}.zip"'},
     )
+
+
+def skill_metadata(approval: ArtifactApproval, sha256: str) -> dict[str, Any]:
+    return {
+        "projectId": approval.project_id,
+        "runId": approval.product_run_id,
+        "artifactId": approval.artifact_id,
+        "version": approval.version,
+        "sha256": sha256,
+        # A structure check is not a trial in the user's agent environment.
+        "status": "not_run",
+    }
+
+
+def skill_source(project_id: str, run_id: str, artifact_id: str):
+    return (
+        ArtifactApproval.project_id == project_id,
+        ArtifactApproval.product_run_id == run_id,
+        ArtifactApproval.artifact_id == artifact_id,
+    )
+
+
+@router.post(SKILL_ROUTE)
+async def create_skill(
+    project_id: str,
+    run_id: str,
+    artifact_id: str,
+    body: dict[str, Any],
+    session: SessionDependency,
+    user: CurrentUser,
+) -> dict[str, Any]:
+    rules = parse(SkillRules, body)
+    digest = request_hash(rules.model_dump(mode="json", by_alias=True))
+    # A short project-wide write lock also serializes on SQLite, where
+    # SELECT FOR UPDATE is ignored. No external I/O runs under this lock.
+    await session.execute(update(Project).where(
+        Project.id == project_id,
+        Project.owner_id == user.id,
+        Project.deleted.is_(False),
+        Project.client_project_id.is_not(None),
+    ).values(updated_at=Project.updated_at))
+    project = await require_project(session, project_id, user)
+    approval = await session.scalar(select(ArtifactApproval).where(*skill_source(project.id, run_id, artifact_id)))
+    existing = await session.get(ProductSkill, approval.id) if approval is not None else None
+    if existing is not None and approval is not None:
+        if digest != existing.rules_sha256:
+            raise ProductError(409, "skill_rules_conflict", "Для этой версии скилл уже создан. Измените правила в новой версии результата.")
+        return skill_metadata(approval, existing.sha256)
+
+    _, chain = await require_chain(session, project, run_id)
+    document = next((item for item in chain.documents if item.id == artifact_id), None)
+    if document is None:
+        raise ProductError(404, "artifact_not_found", "Версия документа не найдена в этом запуске")
+    stages = (project.product or {}).get("stages", [])
+    final_stage_id = stages[-1]["id"] if stages else None
+    if (approval is None or approval.version != document.version or document.file is None
+            or document.stage_id != final_stage_id or document.document_id != final_stage_id
+            or chain.status() != "completed"):
+        raise ProductError(409, "skill_not_available", "Скилл можно создать для одобренной итоговой версии завершённого запуска.")
+    try:
+        archive = build_skill_zip(
+            rules, project_id=project.id, run_id=run_id, artifact_id=artifact_id, version=approval.version
+        )
+    except ValueError:
+        raise ProductError(500, "skill_unavailable", "Не удалось собрать или проверить архив скилла") from None
+    skill = ProductSkill(
+        approval_id=approval.id,
+        rules_sha256=digest,
+        sha256=hashlib.sha256(archive).hexdigest(),
+        archive=archive,
+    )
+    session.add(skill)
+    await session.commit()
+    return skill_metadata(approval, skill.sha256)
+
+
+@router.get(SKILL_ROUTE)
+async def get_skill(
+    project_id: str,
+    run_id: str,
+    artifact_id: str,
+    session: SessionDependency,
+    user: CurrentUser,
+) -> dict[str, Any]:
+    project = await require_project(session, project_id, user)
+    found = (await session.execute(
+        select(ArtifactApproval, ProductSkill.sha256)
+        .join(ProductSkill, ProductSkill.approval_id == ArtifactApproval.id)
+        .where(*skill_source(project.id, run_id, artifact_id))
+    )).one_or_none()
+    if found is None:
+        raise ProductError(404, "skill_not_found", "Для этой версии скилл ещё не создан")
+    return skill_metadata(*found)
+
+
+@router.get(SKILL_ROUTE + "/zip")
+async def download_skill(
+    project_id: str,
+    run_id: str,
+    artifact_id: str,
+    session: SessionDependency,
+    user: CurrentUser,
+) -> Response:
+    project = await require_project(session, project_id, user)
+    found = (await session.execute(
+        select(ArtifactApproval.version, ProductSkill.archive, ProductSkill.sha256)
+        .join(ProductSkill, ProductSkill.approval_id == ArtifactApproval.id)
+        .where(*skill_source(project.id, run_id, artifact_id))
+    )).one_or_none()
+    if found is None:
+        raise ProductError(404, "skill_not_found", "Для этой версии скилл ещё не создан")
+    version, archive, sha256 = found
+    if hashlib.sha256(archive).hexdigest() != sha256:
+        raise ProductError(503, "skill_unavailable", "Сохранённый архив скилла не прошёл проверку целостности")
+    return Response(archive, media_type="application/zip", headers={
+        "Content-Disposition": f'attachment; filename="{SKILL_NAME}-v{version}.zip"',
+        "Cache-Control": "private, no-store",
+    })
