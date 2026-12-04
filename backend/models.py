@@ -561,6 +561,20 @@ class ArtifactApproval(Base):
     )
 
 
+class ProductSkill(Base):
+    """Immutable archive for an approved version in the product workspace."""
+
+    __tablename__ = "product_skills"
+
+    approval_id: Mapped[str] = mapped_column(
+        ForeignKey("artifact_approvals.id", ondelete="CASCADE"), primary_key=True
+    )
+    rules_sha256: Mapped[str] = mapped_column(String(64))
+    sha256: Mapped[str] = mapped_column(String(64))
+    archive: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class ProjectFile(Base):
     __tablename__ = "project_files"
     __table_args__ = (
