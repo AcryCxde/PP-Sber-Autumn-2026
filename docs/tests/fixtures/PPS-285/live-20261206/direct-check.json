@@ -1,0 +1,54 @@
+{
+  "new-applications.csv": {
+    "exitCode": 1,
+    "unchanged": true,
+    "inputSha256": "a5b4176bb21d0d78c8d9fd03e85a4dd1dd85c269e77b03f9fa5a7b94f72c5898",
+    "report": {
+      "status": "not_ready",
+      "checkedRows": 3,
+      "issueCount": 2,
+      "issues": [
+        {
+          "code": "blank_value",
+          "column": "city",
+          "line": 3
+        },
+        {
+          "code": "duplicate_key",
+          "firstLine": 2,
+          "line": 3
+        }
+      ],
+      "issuesTruncated": false
+    }
+  },
+  "clean.csv": {
+    "exitCode": 0,
+    "unchanged": true,
+    "inputSha256": "4f9fccc7f6b23fb8fb774f0e4b849d3f3bfcf74de45ccd08911b935af83fc1db",
+    "report": {
+      "status": "ready",
+      "checkedRows": 2,
+      "issueCount": 0,
+      "issues": [],
+      "issuesTruncated": false
+    }
+  },
+  "broken.csv": {
+    "exitCode": 2,
+    "unchanged": true,
+    "inputSha256": "ead6b68773b2f752f898e15864b030541b426d901ab5f4df4ac8f1d91f0287c4",
+    "report": {
+      "status": "not_checked",
+      "checkedRows": 0,
+      "issueCount": 1,
+      "issues": [
+        {
+          "code": "invalid_csv",
+          "line": 2
+        }
+      ],
+      "issuesTruncated": false
+    }
+  }
+}
