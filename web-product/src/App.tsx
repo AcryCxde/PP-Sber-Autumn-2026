@@ -2,11 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError, CtfApi, recoverRejectedOperation, assertDraftCurrent, draftStorageChanged } from "./api.ts";
 import { FacilitatorQuestions } from "./FacilitatorQuestions.tsx";
 import { CsvSkillPanel } from "./CsvSkillPanel.tsx";
+import { ImplementerSkillPanel } from "./ImplementerSkillPanel.tsx";
 import { csvSkillTarget } from "./csvSkill.ts";
 import {
   IDENTITY,
   KEY,
   ROLES,
+  IMPLEMENTER_ROLE,
   QUESTIONS,
   exampleProject,
   latest,
@@ -22,6 +24,7 @@ import {
   shouldPollRun,
   newProject,
   projectPayload,
+  projectPerspective,
   MAX_PLAN_STAGES,
   readProjects,
   type Project,
@@ -740,6 +743,8 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
       .sort((a, b) => b.version - a.version) || [];
   const a = versions.find((a) => a.id === artifactId) || versions[0];
   const skillTarget = !sample && p && a ? csvSkillTarget(p, a) : undefined;
+  const isImplementer = Boolean(p?.team.includes(IMPLEMENTER_ROLE));
+  const ResultSkillPanel = isImplementer ? ImplementerSkillPanel : CsvSkillPanel;
   const answerDraft = p?.answerDraft?.questionId === run?.question?.id
     ? p?.answerDraft?.answers || (p?.answerDraft?.text && run?.question?.questions.length === 1
       ? { [run.question.questions[0].text]: { selected: [], custom: p.answerDraft.text } } : {}) : {};
@@ -761,6 +766,8 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
   const onboarding = view === "onboard" && p && !sample;
   const inProject = Boolean(p) && !sample && (view === "onboard" || view === "workspace");
   const prepLocked = Boolean(p?.run || p?.pending);
+  const preparationStep = isImplementer && p?.step === 1 ? 2 : (p?.step ?? 0);
+  const preparationNumber = isImplementer && preparationStep > 1 ? preparationStep : preparationStep + 1;
   const answeredCount = p ? p.answers.findIndex((x) => !x.trim()) : 0;
   // Questions open one at a time; an already answered later question stays visible.
   const lastAnswered = p
@@ -780,17 +787,17 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
         : "Черновик в этом браузере";
   const nextStep = !p
     ? ""
-    : p.step === 0
+    : preparationStep === 0
       ? "Назовите проект и опишите задачу"
-      : p.step === 1
+      : preparationStep === 1
         ? answeredCount === -1
           ? "Посмотреть и выбрать команду"
           : "Ответьте на вопрос фасилитатора"
-        : p.step === 2
+        : preparationStep === 2
           ? "Проверьте состав команды"
           : "Согласуйте этапы и результаты";
   function goToStep(i: number) {
-    if (!p || block) return;
+    if (!p || block || (isImplementer && i === 1)) return;
     if (i === 4) {
       setView("workspace");
       setStageId(run?.stageId || p.stages[0].id);
@@ -973,20 +980,22 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
               <p className="sidebar-caption">Подготовка проекта</p>
               <nav className="nav-list" aria-label="Подготовка проекта">
                 {NAV_STEPS.map((name, i) => {
+                  if (isImplementer && i === 1) return null;
                   const current =
-                    i === 4 ? view === "workspace" : view === "onboard" && p.step === i;
+                    i === 4 ? view === "workspace" : view === "onboard" && preparationStep === i;
                   const enabled =
-                    i === 4 ? p.step === 4 : !prepLocked && i <= p.step;
+                    i === 4 ? p.step === 4 : !prepLocked && i <= preparationStep;
+                  const done = i < preparationStep && !current;
                   return (
                     <button
                       key={name}
-                      className={`nav-button${current ? " active" : ""}${i < p.step && !current ? " done" : ""}`}
+                      className={`nav-button${current ? " active" : ""}${done ? " done" : ""}`}
                       disabled={block || !enabled}
                       aria-current={current ? "step" : undefined}
                       onClick={() => goToStep(i)}
                     >
                       <span className="nav-num">
-                        {i < p.step && !current ? "✓" : i + 1}
+                        {done ? "✓" : isImplementer && i >= 2 ? i : i + 1}
                       </span>
                       <span className="nav-text">{name}</span>
                     </button>
@@ -1328,7 +1337,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
               {view === "onboard" && p ? (
                 <section className="onboarding" aria-labelledby="onboard-title">
                   <p className="eyebrow">
-                    ГОТОВИМ ВАШ ПРОЕКТ · ШАГ {p.step + 1} ИЗ 4
+                    ГОТОВИМ ВАШ ПРОЕКТ · ШАГ {preparationNumber} ИЗ {isImplementer ? 3 : 4}
                   </p>
                   <h1 className="page-title" id="onboard-title">
                     {
@@ -1337,7 +1346,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                         <>Уточним задачу <em>вместе.</em></>,
                         <>Выберите команду <em>вокруг задачи.</em></>,
                         <>Согласуйте путь <em>к результату.</em></>,
-                      ][p.step]
+                      ][preparationStep]
                     }
                   </h1>
                   <p className="lead">
@@ -1347,7 +1356,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                         "Фасилитатор задаёт вопросы по одному. Ответ «пока не знаю» лучше выдуманного факта.",
                         "Посмотрите вклад каждой AI-роли: вы можете изменить состав и указать недостающую экспертизу.",
                         "Проверьте этапы и ожидаемые результаты. Работа запускается отдельно после вашего подтверждения.",
-                      ][p.step]
+                      ][preparationStep]
                     }
                   </p>
                   {p.step > 0 ? (
@@ -1359,6 +1368,21 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                   {p.step === 0 ? (
                     <div className="brief-box surface">
                       <p className="section-kicker">01 / СУТЬ ЗАДАЧИ</p>
+                      <fieldset className="project-perspective">
+                        <legend className="field-label">Ваша роль в этом проекте</legend>
+                        <label className="question-option">
+                          <input type="radio" name="project-role" value="decision-owner"
+                            checked={!isImplementer} disabled={block}
+                            onChange={() => patch(projectPerspective(p, false))} />
+                          <span>Владелец решения</span>
+                        </label>
+                        <label className="question-option">
+                          <input type="radio" name="project-role" value={IMPLEMENTER_ROLE}
+                            checked={isImplementer} disabled={block}
+                            onChange={() => patch(projectPerspective(p, true))} />
+                          <span>Ответственный за реализацию</span>
+                        </label>
+                      </fieldset>
                       <label className="field">
                         <span className="field-label">Название проекта</span>
                         <input
@@ -1440,17 +1464,17 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                         <button
                           className="primary"
                           disabled={block || !p.title.trim() || !p.goal.trim()}
-                          onClick={() => patch({ step: 1 })}
+                          onClick={() => patch({ step: isImplementer ? 2 : 1 })}
                         >
-                          К вопросам фасилитатора
+                          {isImplementer ? "К выбору команды" : "К вопросам фасилитатора"}
                         </button>
                         <span className="notice-line">
-                          Сроки, ограничения и детали уточним в диалоге.
+                          {isImplementer ? "После запуска фасилитатор уточнит недостающее по одному вопросу." : "Сроки, ограничения и детали уточним в диалоге."}
                         </span>
                       </div>
                     </div>
                   ) : null}
-                  {p.step === 1 ? (
+                  {preparationStep === 1 ? (
                     <div className="facilitator-chat surface" aria-label="Вопросы фасилитатора">
                       <div className="chat-header">
                         <div className="question-top">
@@ -1531,7 +1555,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                       </div>
                     </div>
                   ) : null}
-                  {p.step === 2 ? (
+                  {preparationStep === 2 ? (
                     <>
                       <div className="team-pane surface">
                         <div className="team-pane-head">
@@ -1554,7 +1578,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                             </div>
                             <span className="team-added-label">Всегда в команде</span>
                           </article>
-                          {ROLES.map((r) => (
+                          {ROLES.filter(r => r.id !== IMPLEMENTER_ROLE).map((r) => (
                             <label
                               className={`team-role-row selectable${p.team.includes(r.id) ? " chosen" : ""}`}
                               key={r.id}
@@ -1606,9 +1630,9 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                         <button
                           className="secondary"
                           disabled={block}
-                          onClick={() => patch({ step: 1 })}
+                          onClick={() => patch({ step: isImplementer ? 0 : 1 })}
                         >
-                          ← Вернуться к вопросам
+                          {isImplementer ? "← Вернуться к задаче" : "← Вернуться к вопросам"}
                         </button>
                         <span>Выбранные роли станут частью плана.</span>
                         <button
@@ -1741,7 +1765,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                       </div>
                     </>
                   ) : null}
-                  {p.step === 1 ? (
+                  {preparationStep === 1 ? (
                     <button
                       className="text-btn back-link"
                       disabled={block}
@@ -1899,7 +1923,9 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                         )}
                         {isWaiting(run) && run?.question ? (
                           <FacilitatorQuestions
+                            key={run.question.id}
                             group={run.question}
+                            sequential={isImplementer}
                             draft={answerDraft}
                             disabled={block || sample || Boolean(p.pending) || !questionReady}
                             onChange={(answers) =>
@@ -2209,7 +2235,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                   ) : null}
                                 </div>
                                 {skillTarget ? (
-                                  <CsvSkillPanel
+                                  <ResultSkillPanel
                                     key={`${skillTarget.projectId}/${skillTarget.runId}/${skillTarget.artifactId}/v${skillTarget.version}`}
                                     api={api} target={skillTarget} saved={a.saved} approved={approved(p, a)} hasFile={Boolean(a.file)}
                                     blocked={block || Boolean(p.pending)}

@@ -12,8 +12,8 @@ export function csvSkillTarget(project: Project, artifact: Artifact): SkillTarge
   return { projectId: project.serverId, runId: run.id, artifactId: artifact.id, version: artifact.version };
 }
 
-export function skillRoute({ projectId, runId, artifactId }: SkillTarget): string {
-  return `projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}/skill`;
+export function skillRoute({ projectId, runId, artifactId }: SkillTarget, type: "skill" | "implementer-skill" = "skill"): string {
+  return `projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}/${type}`;
 }
 
 export function parseSkillReceipt(value: unknown, target: SkillTarget): SkillReceipt {

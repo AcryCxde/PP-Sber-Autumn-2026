@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import re
+import unicodedata
 import zipfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -30,6 +31,8 @@ from backend.repository import ACTIVE_RUN_STATUSES, TERMINAL_RUN_STATUSES
 
 
 DOCUMENTS_DIR = "coreteams"
+IMPLEMENTER_ROLE = "implementer"
+CLI_QUESTION_MARKER = "CORETEAMS_QUESTION"
 
 # Реестр ролей, из которых пользователь собирает команду; совпадает с ROLES в web-product.
 ROLES: dict[str, tuple[str, str, str]] = {
@@ -52,6 +55,11 @@ ROLES: dict[str, tuple[str, str, str]] = {
         "Редактор",
         "Собрать выводы в понятный результат",
         "Документ для следующего шага",
+    ),
+    IMPLEMENTER_ROLE: (
+        "Ответственный за реализацию",
+        "Отделить подтверждённые условия реализации от неизвестных и выбрать безопасный минимальный тест",
+        "План минимальной проверки с основаниями и условиями остановки",
     ),
 }
 
@@ -154,7 +162,37 @@ def _rules() -> list[str]:
     ]
 
 
-def initial_prompt(plan: dict[str, Any], material_names: list[str]) -> str:
+def implementer_rules(plan: dict[str, Any], *, cli_question_protocol: bool = False) -> list[str]:
+    if IMPLEMENTER_ROLE not in plan["team"]:
+        return []
+    rules = [
+        "",
+        "## Правила ответственного за реализацию",
+        "Перед сохранением любого документа проверь, был ли уже диалог о самых важных неизвестных. "
+        "Если уточнений ещё не было и не подтверждён хотя бы один существенный параметр испытания, "
+        "сначала обязательно задай один главный уточняющий вопрос, даже если можно написать черновик. "
+        "Не заменяй вопрос предложением в конце отчёта. Ответа дождись до сохранения документов.",
+        "Не спрашивай повторно то, на что пользователь уже ответил. Ответ «неизвестно» сохраняй как "
+        "неизвестное. Если после ответа безопасный следующий шаг уже можно описать, не спрашивай всё подряд, "
+        "а подготовь документ с оставшимися неизвестными и одним минимальным шагом.",
+        "Для испытания неизменяемого оборудования не предлагай его модифицировать. Не придумывай "
+        "маршрут, питание, сеть, допуски, условия остановки, подтверждение безопасности или спроса.",
+        "Раздели подтверждённые ответы пользователя, допущения и неизвестное. Если данных "
+        "недостаточно, опиши минимальную безопасную проверку недостающего условия без запуска оборудования "
+        "и не делай вывод о допуске к испытанию. Указанный бюджет не подтверждает осуществимость.",
+    ]
+    if cli_question_protocol:
+        rules.append(
+            "В этом неинтерактивном CLI AskUserQuestion недоступен. Когда нужен вопрос (ровно один элемент questions), "
+            "выведи ровно одну строку без Markdown, пояснений или вызова Write, затем остановись: "
+            f'{CLI_QUESTION_MARKER} {{"question":"Один вопрос пользователю?"}}'
+        )
+    else:
+        rules.append("Для вопроса используй AskUserQuestion (ровно один элемент questions), затем остановись.")
+    return rules
+
+
+def initial_prompt(plan: dict[str, Any], material_names: list[str], *, cli_question_protocol: bool = False) -> str:
     lines = _brief(plan, material_names)
     lines += ["", "## План, согласованный пользователем"]
     for index, stage in enumerate(plan["stages"], start=1):
@@ -169,6 +207,7 @@ def initial_prompt(plan: dict[str, Any], material_names: list[str]) -> str:
         "Пройди этапы по порядку. Результат каждого этапа сохрани инструментом Write "
         "в указанный для него файл — пользователь видит только сохранённые документы.",
         *_rules(),
+        *implementer_rules(plan, cli_question_protocol=cli_question_protocol),
     ]
     return "\n".join(lines)
 
@@ -182,6 +221,7 @@ def rework_prompt(
     version: int,
     content: str,
     text: str,
+    cli_question_protocol: bool = False,
 ) -> str:
     lines = _brief(plan, material_names)
     lines += [
@@ -196,6 +236,7 @@ def rework_prompt(
         "## Как работать",
         f"Подготовь новую полную версию с учётом замечания и сохрани её инструментом Write в {path}.",
         *_rules(),
+        *implementer_rules(plan, cli_question_protocol=cli_question_protocol),
     ]
     return "\n".join(lines)
 
@@ -205,6 +246,32 @@ def answer_content(questions: list[dict[str, Any]], answers: dict[str, str]) -> 
     if len(questions) == 1:
         return answers[questions[0]["text"]].strip()
     return "\n".join(f"{item['text']} — {answers[item['text']].strip()}" for item in questions)
+
+
+def parse_cli_question(output: str) -> str | None:
+    """Accept only a single, exact role question frame from the CLI."""
+    prefix = CLI_QUESTION_MARKER + " "
+    candidate = output.strip()
+    if not candidate.startswith(prefix) or len(candidate) > 4000 or len(candidate.splitlines()) != 1:
+        return None
+    try:
+        fields = json.loads(candidate[len(prefix):], object_pairs_hook=list)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(fields, list) or len(fields) != 1 or not isinstance(fields[0], tuple):
+        return None
+    key, question = fields[0]
+    if key != "question" or not isinstance(question, str):
+        return None
+    question = question.strip()
+    if (
+        not 2 <= len(question) <= 500 or not question.endswith("?") or question.count("?") != 1
+        or CLI_QUESTION_MARKER in question
+    ):
+        return None
+    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in question):
+        return None
+    return question
 
 
 # --- Снимки Run --------------------------------------------------------------------------
@@ -390,7 +457,11 @@ async def load_workspace(session: AsyncSession, project: Project) -> Workspace:
     rows = (await session.execute(
         select(ProjectRun, Run)
         .join(Run, Run.id == ProjectRun.run_id)
-        .where(ProjectRun.product_run_id.in_(list(chains)))
+        .where(
+            ProjectRun.project_id == project.id,
+            ProjectRun.product_run_id.in_(list(chains)),
+            Run.conversation_id == project.conversation_id,
+        )
         .order_by(ProjectRun.created_at, Run.id)
     )).all() if chains else []
     owner: dict[str, Chain] = {}

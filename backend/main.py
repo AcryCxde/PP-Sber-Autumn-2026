@@ -59,7 +59,7 @@ from backend.repository import (
     reconcile_orphaned_runs,
 )
 from backend.runner_app import RunnerBridge, create_runner_router
-from backend.product import ProductError
+from backend.product import CLI_QUESTION_MARKER, ProductError, parse_cli_question
 from backend.runner_executor import run_via_runner
 from backend.runner_transport import RunnerTransport
 from backend.storage import create_storage
@@ -429,6 +429,9 @@ async def execute_accepted_run(
     acceptance: Any,
     content: str,
     deliver_event: Any,
+    *,
+    implementer_cli: bool = False,
+    answered_questions: tuple[str, ...] = (),
 ) -> None:
     """Commit the unique admission before any executor or workspace side effect."""
     committed_admission: AdmissionResult | None = None
@@ -627,6 +630,7 @@ async def execute_accepted_run(
     workspace: Path | None = None
     files_before: WorkspaceFiles | None = None
     written_bytes: dict[str, bytes] = {}
+    pending_writes: list[tuple[str, str]] = []
 
     async def publish_event(event_data: dict[str, Any]) -> Event:
         async with app_state.database.session() as session:
@@ -698,6 +702,47 @@ async def execute_accepted_run(
                 raise ArtifactSaveError("Artifact snapshot could not be saved") from error
             saved_count += 1
             await deliver_event(stored_event)
+
+    async def interpret_implementer_question(result_text: Any, denials: Any) -> bool:
+        """Return whether a scoped CLI question was handled, including invalid frames."""
+        nonlocal run_status, error_code
+        streamed = "\n\n".join(assistant_parts).strip()
+        final = result_text.strip() if isinstance(result_text, str) else ""
+        outputs = [value for value in (streamed, final) if value]
+        marker_present = any(CLI_QUESTION_MARKER in value for value in outputs)
+        tool_denied = questions and isinstance(denials, list) and any(
+            isinstance(item, dict) and item.get("tool_name") == "AskUserQuestion" for item in denials
+        )
+        if not marker_present and not tool_denied:
+            return False
+
+        # A question turn is mutually exclusive with publication of drafts or protocol text.
+        assistant_parts.clear()
+        if marker_present:
+            framed = {parse_cli_question(value) for value in outputs}
+            text = next(iter(framed)) if len(framed) == 1 else None
+            proposed = [{"text": text, "options": []}] if text is not None else []
+        else:
+            proposed = questions if len(questions) == 1 else []
+
+        def normalized(value: str) -> str:
+            return " ".join(value.casefold().rstrip("?.! ").split())
+
+        latest = normalized(proposed[0]["text"]) if proposed and CLI_QUESTION_MARKER not in proposed[0]["text"] else None
+        after = await asyncio.to_thread(
+            workspace_files, workspace, skip_dirs={MATERIALS_DIR},
+            max_entries=app_state.settings.artifact_scan_max_entries,
+        ) if workspace is not None and files_before is not None else None
+        if (
+            not latest or latest in {normalized(question) for question in answered_questions}
+            or pending_writes or files_before is None or files_before.truncated
+            or after is None or after.truncated or after != files_before
+        ):
+            run_status, error_code = "failed", "claude_request_failed"
+            return True
+
+        await publish_event(question_asked_event(proposed))
+        return True
 
     async def finalize_and_store_terminal() -> Event:
         assistant_content = "\n\n".join(assistant_parts).strip()
@@ -784,7 +829,7 @@ async def execute_accepted_run(
 
                 if event_type == "tool":
                     tool_seen = True
-                    if routing is not None and event_data.get("name") == "AskUserQuestion":
+                    if (routing is not None or implementer_cli) and event_data.get("name") == "AskUserQuestion":
                         questions = cli_questions(event_data.get("input")) or questions
                     if event_data.get("tool_id"):
                         tool_calls[str(event_data["tool_id"])] = event_data
@@ -807,16 +852,17 @@ async def execute_accepted_run(
                             if isinstance(file_path, str) and isinstance(
                                 file_content, str
                             ):
-                                await persist_artifact(
-                                    file_path=file_path,
-                                    file_content=file_content,
-                                )
+                                if implementer_cli:
+                                    pending_writes.append((file_path, file_content))
+                                else:
+                                    await persist_artifact(file_path=file_path, file_content=file_content)
                     continue
 
                 if event_type == "message" and event_data.get("content"):
                     content_part = str(event_data["content"])
                     assistant_parts.append(content_part)
-                    await publish_event(message_created_event(content_part))
+                    if not implementer_cli:
+                        await publish_event(message_created_event(content_part))
                     continue
 
                 if event_type == "result":
@@ -853,15 +899,23 @@ async def execute_accepted_run(
             error_code = "claude_session_state_uncertain"
         elif exit_code == 0 and not result_is_error:
             run_status = "completed"
-            await persist_changed_files()
             denials = result_event.get("permission_denials")
-            if questions and isinstance(denials, list) and any(
-                isinstance(item, dict) and item.get("tool_name") == "AskUserQuestion" for item in denials
-            ):
-                await publish_event(question_asked_event(questions))
-            if not assistant_parts and isinstance(result_text, str) and result_text.strip():
-                assistant_parts.append(result_text.strip())
-                await publish_event(message_created_event(result_text.strip()))
+            if not (implementer_cli and await interpret_implementer_question(result_text, denials)):
+                for file_path, file_content in pending_writes:
+                    await persist_artifact(file_path=file_path, file_content=file_content)
+                await persist_changed_files()
+                if questions and isinstance(denials, list) and any(
+                    isinstance(item, dict) and item.get("tool_name") == "AskUserQuestion" for item in denials
+                ):
+                    await publish_event(question_asked_event(questions))
+                if implementer_cli:
+                    if not assistant_parts and isinstance(result_text, str) and result_text.strip():
+                        assistant_parts.append(result_text.strip())
+                    for part in assistant_parts:
+                        await publish_event(message_created_event(part))
+                elif not assistant_parts and isinstance(result_text, str) and result_text.strip():
+                    assistant_parts.append(result_text.strip())
+                    await publish_event(message_created_event(result_text.strip()))
         else:
             run_status = "failed"
             if routing is not None and model_failed:
@@ -911,6 +965,8 @@ async def execute_accepted_run(
         run_status = "failed"
         error_code = "claude_request_failed"
     finally:
+        if implementer_cli and any(CLI_QUESTION_MARKER in part for part in assistant_parts):
+            assistant_parts.clear()
         await stop_process(process)
         if stderr_task is not None:
             stderr_task.cancel()

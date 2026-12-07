@@ -1,6 +1,7 @@
 import { parseRun, parseApproval, type Artifact, type Run, type Project } from "./domain.ts";
 import type { EventName, Fields } from "./journey.ts";
 import { parseSkillReceipt, skillRoute, type SkillReceipt, type SkillRules, type SkillTarget } from "./csvSkill.ts";
+import { parseImplementerSkillReceipt, type ImplementerSkillReceipt } from "./implementerSkill.ts";
 /** Fired on HTTP 401: the session cookie expired or was revoked; the sign-in gate listens. */
 export const UNAUTHORIZED_EVENT = "coreteams:unauthorized";
 export class ApiError extends Error {
@@ -183,7 +184,24 @@ export class CtfApi {
     return parseSkillReceipt(await this.request(skillRoute(target), rules), target);
   }
   async downloadCsvSkill(receipt: SkillReceipt): Promise<Blob> {
-    const blob = await this.zip(`${skillRoute(receipt)}/zip`);
+    return this.downloadSkillZip(skillRoute(receipt), receipt);
+  }
+  async implementerSkill(target: SkillTarget): Promise<ImplementerSkillReceipt | null> {
+    try {
+      return parseImplementerSkillReceipt(await this.request(skillRoute(target, "implementer-skill")), target);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404 && e.code === "skill_not_found") return null;
+      throw e;
+    }
+  }
+  async createImplementerSkill(target: SkillTarget): Promise<ImplementerSkillReceipt> {
+    return parseImplementerSkillReceipt(await this.request(skillRoute(target, "implementer-skill"), {}), target);
+  }
+  async downloadImplementerSkill(receipt: ImplementerSkillReceipt): Promise<Blob> {
+    return this.downloadSkillZip(skillRoute(receipt, "implementer-skill"), receipt);
+  }
+  private async downloadSkillZip(route: string, receipt: SkillReceipt): Promise<Blob> {
+    const blob = await this.zip(`${route}/zip`);
     const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
     const sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
     if (sha256 !== receipt.sha256) throw new Error("Архив не совпадает с сохранённой версией скилла.");

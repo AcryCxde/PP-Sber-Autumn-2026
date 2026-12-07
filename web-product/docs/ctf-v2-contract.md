@@ -38,11 +38,23 @@ All three routes are scoped to the signed-in project owner and use the exact pro
 
 Skill metadata is `{projectId,runId,artifactId,version,sha256,status:"not_run"}`. `not_run` means draft, even if the package structure is valid. Download and re-download do not update trial status. Document approval is separate from checking the skill in a compatible agent environment.
 
+## PPS-285 — implementer skill
+
+The project brief selects a perspective. The implementer perspective is represented by the `implementer` ID in the persisted project `team`. This path goes straight from the brief to team and plan editing, with a single technical result stage by default. It leaves the three preparation-answer slots empty in the transport payload and gathers missing facts through the live facilitator instead. The workspace shows the implementer skill instead of the CSV pilot for this perspective.
+
+| Route suffix under `projects/{id}/runs/{runId}/artifacts/{artifactId}` | Result |
+| --- | --- |
+| `POST /implementer-skill` | Body `{}`. Builds the ZIP using confirmed facilitator answers for the producing Run and exact approved, saved final result. No input for manual rules. Repeating the operation returns the saved package. |
+| `GET /implementer-skill` | Metadata, or `404 skill_not_found` if no package was saved for that version. |
+| `GET /implementer-skill/zip` | Stored bytes as `application/zip`, the only skill delivery format. The client also checks the SHA-256 against the saved metadata. |
+
+Implementer metadata adds `technicalRunId` and `resultVersionId` to the pilot receipt fields. `runId` is the project Run used in the URL, and `resultVersionId` must match `artifactId`. The client still shows `not_run` as draft. Approval and downloading are not evidence of an independent trial.
+
 ## Run and artifact payloads
 
 Run: `{id,revision,status,stageId,question?,progress?,parentRunId?,sourceArtifactId?,messages,artifacts,roleEvents?,usage?}`. Status: queued/running/clarification/waiting_for_input/review/completed/failed/outcome_unknown. Completed/failed/outcome_unknown are explicit server terminal outcomes: immutable status/revision/history; no reopening or late events. `review` alone is NOT technical completion and cannot start rework. User acceptance is separate from completion. A transport timeout never sets terminal outcome_unknown or success.
 
-Waiting requires `question:{id,questions:[{text,header:string|null,options:[{label,description:string|null}],multi_select:boolean,allow_custom:boolean}]}`. All questions are rendered; each requires an answer. Duplicate texts/options are rejected as ambiguous; single-choice/custom are mutually exclusive. GET refresh never carries an old question's answers into a different question. HTTP4xx `code:"unknown_fork"` (also supported at `error.code`) is a definite rejection: mark old operation non-replayable, GET current state and ask for answers again; if GET fails, manual refresh remains available. Do not treat 5xx/transport ambiguity as rejection. Old persisted v2 mutations retain original bytes/ID, are marked legacy and cannot be silently replayed as new format.
+Waiting requires `question:{id,questions:[{text,header:string|null,options:[{label,description:string|null}],multi_select:boolean,allow_custom:boolean}]}`. Each question requires an answer. The implementer path shows one prompt at a time; if a grouped fork is received, the client displays questions sequentially and still sends a single answer payload with all its exact keys. Duplicate texts/options are rejected as ambiguous; single-choice/custom are mutually exclusive. GET refresh never carries an old question's answers into a different question. HTTP4xx `code:"unknown_fork"` (also supported at `error.code`) is a definite rejection: mark old operation non-replayable, GET current state and ask for answers again; if GET fails, manual refresh remains available. Do not treat 5xx/transport ambiguity as rejection. Old persisted v2 mutations retain original bytes/ID, are marked legacy and cannot be silently replayed as new format.
 
 `progress:{stage:interrupted|recovering|working,attempt?:positiveInt,context_restored?:boolean}` represents server evidence, not client timers. Interrupted/recovering disables the old answer form; the question can be absent while it is being replaced. `roleEvents?:[{id,roleId,type:role.started|role.completed|role.failed,at:ISO}]` is a **proposed snapshot projection** of existing role events; immutable IDs/payloads. No events means no execution evidence, regardless of selected team/prompt. Stage IDs must belong to the user's plan; gateway must validate against its stored plan and roles against its registry, not merely echo client input. Before upload, client recomputes SHA-256 over actual local bytes and stops on mismatch; matching upload receipt is required before initial Run. Real ingest/durability/security are server gates, not proved by an echoed hash.
 

@@ -505,6 +505,10 @@ class ProjectRun(Base):
     display_text: Mapped[str | None] = mapped_column(Text)
     # Immutable body fingerprint for idempotent answer replay; legacy links remain null.
     request_hash: Mapped[str | None] = mapped_column(String(64))
+    # Explicitly accepted inputs for the exact facilitator question, not generated text.
+    confirmed_answer: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+    # Runner transport keeps one technical run across backend attempts after a question.
+    transport_run_id: Mapped[str | None] = mapped_column(String(36))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,
@@ -570,6 +574,8 @@ class ProductSkill(Base):
         ForeignKey("artifact_approvals.id", ondelete="CASCADE"), primary_key=True
     )
     rules_sha256: Mapped[str] = mapped_column(String(64))
+    # Present in role-based packages; legacy CSV packages have no technical provenance.
+    technical_run_id: Mapped[str | None] = mapped_column(String(36))
     sha256: Mapped[str] = mapped_column(String(64))
     archive: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

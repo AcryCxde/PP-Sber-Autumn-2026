@@ -172,16 +172,21 @@ def build_skill_zip(
         "references/acceptance-checklist.md": CHECKLIST_MD,
         "scripts/check_csv.py": Path(__file__).with_name("skills").joinpath("csv_readiness.py").read_bytes(),
     }
+    snapshot = build_deterministic_zip(SKILL_NAME, contents)
+    _validate_skill_zip(snapshot, manifest, rules)
+    return snapshot
+
+
+def build_deterministic_zip(name: str, contents: dict[str, str | bytes]) -> bytes:
+    """Store regular files with stable ordering, timestamp and permissions."""
     buffer = io.BytesIO()
     with ZipFile(buffer, "w", compression=ZIP_STORED) as archive:
         for path, content in sorted(contents.items()):
-            entry = ZipInfo(f"{SKILL_NAME}/{path}", date_time=(1980, 1, 1, 0, 0, 0))
+            entry = ZipInfo(f"{name}/{path}", date_time=(1980, 1, 1, 0, 0, 0))
             entry.create_system = 3
             entry.external_attr = (stat.S_IFREG | 0o644) << 16
             archive.writestr(entry, content)
-    snapshot = buffer.getvalue()
-    _validate_skill_zip(snapshot, manifest, rules)
-    return snapshot
+    return buffer.getvalue()
 
 
 def _validate_skill_zip(snapshot: bytes, manifest: dict[str, str | int], rules: SkillRules) -> None:

@@ -584,6 +584,14 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
 .facilitator-question { min-width: 0; margin: 10px 0; padding: 12px 14px; border: 1px solid #dfe8e2; border-radius: 12px; background: #fff; }
 .facilitator-question legend { font-weight: 700; font-size: 14px; padding: 0 6px; overflow-wrap: anywhere; }
 .facilitator-question p { font-size: 13px; color: #4f6468; margin: 4px 0; }
+.project-perspective {
+  min-width: 0;
+  padding: 8px 12px;
+  margin: 12px 0 16px;
+  border: 1px solid #dfe8e2;
+  border-radius: 12px;
+}
+.project-perspective legend { padding: 0 6px; }
 .question-option {
   display: flex;
   gap: 10px;
