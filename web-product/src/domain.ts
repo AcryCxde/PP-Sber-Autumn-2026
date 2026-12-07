@@ -1,6 +1,7 @@
 export const IDENTITY =
   "Рабочее пространство с AI-командой для сложных задач вне одной экспертизы";
 export const KEY = "coreteams-product-workspace:v2";
+export const IMPLEMENTER_ROLE = "implementer";
 export type Role = {
   id: string;
   name: string;
@@ -31,6 +32,12 @@ export const ROLES: Role[] = [
     name: "Редактор",
     purpose: "Собрать выводы в понятный результат",
     output: "Документ для следующего шага",
+  },
+  {
+    id: IMPLEMENTER_ROLE,
+    name: "Ответственный за реализацию",
+    purpose: "Проверить технические требования, ограничения и неизвестное",
+    output: "Минимальный следующий тест с основаниями",
   },
 ];
 export const QUESTIONS = [
@@ -131,6 +138,27 @@ export type Project = {
   draftMessage: string;
   answerDraft?: { questionId: string; text?: string; answers?: Record<string, AnswerValue> };
 };
+const DEFAULT_DECISION_STAGES: Stage[] = [
+  { id: "understand", title: "Разбор задачи", goal: "Факты, ограничения и открытые вопросы" },
+  { id: "options", title: "Варианты решения", goal: "Варианты, источники и основания выбора" },
+  { id: "result", title: "Итоговый результат", goal: "Решение, ограничения и следующий шаг" },
+];
+const DEFAULT_IMPLEMENTER_STAGES: Stage[] = [
+  { id: "result", title: "Проверка технического решения", goal: "Подтверждённые условия, неизвестные и минимальный следующий тест" },
+];
+const copyStages = (stages: Stage[]) => stages.map(stage => ({ ...stage }));
+export function projectPerspective(p: Project, implementer: boolean): Pick<Project, "team" | "stages"> {
+  const defaultStages = implementer ? DEFAULT_DECISION_STAGES : DEFAULT_IMPLEMENTER_STAGES;
+  const stagesUnedited = p.stages.length === defaultStages.length && p.stages.every(
+    (stage, i) => stage.id === defaultStages[i].id && stage.title === defaultStages[i].title && stage.goal === defaultStages[i].goal,
+  );
+  const team = p.team.filter(role => role !== IMPLEMENTER_ROLE);
+  if (implementer) team.push(IMPLEMENTER_ROLE);
+  return {
+    team,
+    stages: stagesUnedited ? copyStages(implementer ? DEFAULT_IMPLEMENTER_STAGES : DEFAULT_DECISION_STAGES) : p.stages,
+  };
+}
 export function newProject(): Project {
   const now = new Date().toISOString();
   return {
@@ -142,23 +170,7 @@ export function newProject(): Project {
     answers: ["", "", ""],
     team: ["researcher", "analyst", "editor"],
     teamNote: "",
-    stages: [
-      {
-        id: "understand",
-        title: "Разбор задачи",
-        goal: "Факты, ограничения и открытые вопросы",
-      },
-      {
-        id: "options",
-        title: "Варианты решения",
-        goal: "Варианты, источники и основания выбора",
-      },
-      {
-        id: "result",
-        title: "Итоговый результат",
-        goal: "Решение, ограничения и следующий шаг",
-      },
-    ],
+    stages: copyStages(DEFAULT_DECISION_STAGES),
     files: [],
     createdAt: now,
     updatedAt: now,
@@ -561,7 +573,9 @@ export function projectPayload(p: Project) {
     goal: p.goal,
     context: p.context,
     scenario: p.scenario,
-    answers: p.answers,
+    // Keep decision-owner answers in the local draft if the perspective was switched.
+    // The implementer receives live, run-scoped questions instead of the preparation form.
+    answers: p.team.includes(IMPLEMENTER_ROLE) ? ["", "", ""] : p.answers,
     team: p.team,
     teamNote: p.teamNote,
     stages: p.stages,

@@ -1,0 +1,43 @@
+{
+  "projectId": "551a4e7a-0c8a-495d-bfc6-5f603959319e",
+  "mode": "real-local-cli",
+  "runId": "09e8582d-7784-47b1-a0ab-0f6a1cee2203",
+  "runStatus": "completed",
+  "questionsAnswered": 0,
+  "artifactId": "a3",
+  "version": 1,
+  "approvalId": "3d186417-aefb-4b06-aa27-3ebbd0e15512",
+  "sourceSha256": "478e4f379bbaf9f9884ef172b106ded638ce2c65266dafb1871ce6d0de3848a3",
+  "archiveSha256": "ec7bbda257dc2b615944677e385a6afc73dee3b05bcfc256b041f368b717632d",
+  "archiveSize": 15411,
+  "repeatedBytesMatch": true,
+  "installedSkillDetected": true,
+  "packedScriptExecutedByCli": true,
+  "result": {
+    "status": "not_ready",
+    "checkedRows": 3,
+    "issueCount": 2,
+    "issues": [
+      {
+        "code": "blank_value",
+        "column": "city",
+        "line": 3
+      },
+      {
+        "code": "duplicate_key",
+        "firstLine": 2,
+        "line": 3
+      }
+    ],
+    "issuesTruncated": false
+  },
+  "newCsvSha256": "a5b4176bb21d0d78c8d9fd03e85a4dd1dd85c269e77b03f9fa5a7b94f72c5898",
+  "commit": "a929b94005654477bb1d7a44718359cd61e59528",
+  "cli": "2.1.331 (Claude Code)",
+  "proxyProfile": "bh-pp",
+  "proxyCheck": "PASS",
+  "skillInvokedByClaude": true,
+  "cliOutcome": "completed",
+  "cliFirstAttempt": "timed out after Skill loaded; retry on identical ZIP passed",
+  "userFacingAnswer": "`new-applications.csv` **не готов к загрузке** (`not_ready`, код выхода `1`). Проверено 3 строки данных, найдено 2 ошибки:\n\n- **Строка 3:** не заполнено обязательное поле `city`.\n- **Строка 3:** дублируется `application_id`, впервые встречающийся в строке 2.\n\nПроверка требовала заполнения `application_id` и `city` и уникальности `application_id`. Список ошибок полный. Файлы не изменялись, загрузка не выполнялась."
+}

@@ -18,13 +18,14 @@ import sqlite3
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from sqlalchemy import select, update
 from sqlalchemy.exc import DBAPIError
 
 from backend.artifact_confirmations import reconcile_artifact_confirmations
 from backend.ai_access import AdmissionResult, AdmissionState
 from backend.harness_estimate import catch_up
 from backend.containers import ContainerError, ContainerManager
-from backend.models import Event
+from backend.models import Event, ProjectRun
 from backend.materials import conversation_materials, materials_note
 from backend.public_events import message_created_event, question_asked_event
 from backend.repository import (
@@ -181,12 +182,27 @@ async def run_via_runner(
         if materials is not None:
             await manager.replace_materials(project, materials.files)
         active = transport.active_run(project)
+        async with database.session() as session:
+            accepted_answer = await session.scalar(select(ProjectRun.confirmed_answer).where(
+                ProjectRun.run_id == run_id,
+            ))
+        if accepted_answer is not None and (
+            active is None or active["status"] != "waiting_for_input" or not active["question"]
+            or accepted_answer["transportRunId"] != active["run_id"]
+        ):
+            raise RunnerRunError("runner_question_unavailable")
         if active is not None and active["status"] == "waiting_for_input" and active["question"]:
+            question = active["question"]
+            answers = {item["text"]: content for item in question["questions"]}
+            if accepted_answer is not None:
+                # The product API saved this exact fork before accepting the continuation.
+                confirmed = {item["question"]: item["answer"] for item in accepted_answer["items"]}
+                if {key[:2000] for key in answers} != set(confirmed):
+                    raise RunnerRunError("runner_question_unavailable")
+                answers = {key: confirmed[key[:2000]] for key in answers}
             transport_run = active["run_id"]
             after_seq = transport.events(project, transport_run)[-1]["seq"]
-            question = active["question"]
-            transport.answer(project, transport_run, run_id, question["question_id"],
-                             {item["text"]: content for item in question["questions"]}, backend_run_id=run_id)
+            transport.answer(project, transport_run, run_id, question["question_id"], answers, backend_run_id=run_id)
         else:
             if active is not None:
                 if active["run_id"] in manager.relaying:
@@ -196,6 +212,15 @@ async def run_via_runner(
             transport_run, after_seq = run_id, 0
             transport.message(project, transport_run, run_id, content + materials_note(materials),
                               backend_run_id=run_id)
+
+        # A linked backend attempt can start or continue a single physical runner run.
+        # Save its association before relaying questions or artifacts.
+        async with database.session() as session:
+            await session.execute(update(ProjectRun).where(
+                ProjectRun.run_id == run_id,
+                ProjectRun.transport_run_id.is_(None),
+            ).values(transport_run_id=transport_run))
+            await session.commit()
 
         manager.relaying.add(transport_run)
         done = False
