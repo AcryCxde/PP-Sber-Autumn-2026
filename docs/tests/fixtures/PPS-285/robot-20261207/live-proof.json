@@ -1,0 +1,72 @@
+{
+  "receipt": {
+    "projectId": "be527c85-f96c-48d6-bfe6-9947e47e2c78",
+    "runId": "a6d261b2-538f-4fe4-802c-1d75b1c0e5b9",
+    "artifactId": "a1",
+    "version": 1,
+    "sha256": "36976b0c62e5eb956975dd3080229530e9b98eb2e9ad68127f2faec33afcc21c",
+    "status": "not_run",
+    "productRunId": "a6d261b2-538f-4fe4-802c-1d75b1c0e5b9",
+    "technicalRunId": "22c8fbf0-b493-4905-abe2-713dfbe131e6",
+    "resultVersionId": "a1"
+  },
+  "manifest": {
+    "projectId": "be527c85-f96c-48d6-bfe6-9947e47e2c78",
+    "runId": "22c8fbf0-b493-4905-abe2-713dfbe131e6",
+    "productRunId": "a6d261b2-538f-4fe4-802c-1d75b1c0e5b9",
+    "technicalRunId": "22c8fbf0-b493-4905-abe2-713dfbe131e6",
+    "backendRunId": "22c8fbf0-b493-4905-abe2-713dfbe131e6",
+    "artifactId": "a1",
+    "resultVersionId": "a1",
+    "version": 1,
+    "status": "not_run"
+  },
+  "questions": [
+    {
+      "id": "ec561579-32e7-4b60-88f4-66c4f78f891d:3",
+      "question": "Какой способ аварийной остановки предусмотрен производителем для этого робота (если это неизвестно, так и укажите)?",
+      "answer": "Неизвестно."
+    }
+  ],
+  "evidence": [
+    {
+      "id": "Q1",
+      "questionId": null,
+      "answerRunId": null,
+      "topics": [
+        "robot",
+        "site",
+        "route",
+        "power",
+        "network",
+        "permissions",
+        "safety",
+        "stopConditions",
+        "demand",
+        "budget"
+      ],
+      "status": "reported",
+      "facts": {
+        "budgetRub": 20000,
+        "robotImmutable": true
+      },
+      "unknownTopics": [],
+      "conflictingFacts": []
+    },
+    {
+      "id": "Q2",
+      "questionId": "ec561579-32e7-4b60-88f4-66c4f78f891d:3",
+      "answerRunId": "22c8fbf0-b493-4905-abe2-713dfbe131e6",
+      "topics": [
+        "stopConditions"
+      ],
+      "status": "unknown",
+      "facts": {},
+      "unknownTopics": [
+        "stopConditions"
+      ],
+      "conflictingFacts": []
+    }
+  ],
+  "sameZipSha": true
+}

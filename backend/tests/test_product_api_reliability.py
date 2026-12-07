@@ -264,7 +264,7 @@ def test_initial_validation_holds_project_root_lock(tmp_path, monkeypatch, claud
     original = api.prepare_initial
     app = make_app(tmp_path)
 
-    async def validate(session, project, workspace, run):
+    async def validate(session, project, workspace, run, **options):
         async with app.state.database.session() as other:
             locked = False
             try:
@@ -272,7 +272,7 @@ def test_initial_validation_holds_project_root_lock(tmp_path, monkeypatch, claud
             except DBAPIError:
                 locked = True
             assert locked, "Project root was not locked before validation"
-        return await original(session, project, workspace, run)
+        return await original(session, project, workspace, run, **options)
 
     monkeypatch.setattr(api, "prepare_initial", validate)
     with TestClient(app) as client:

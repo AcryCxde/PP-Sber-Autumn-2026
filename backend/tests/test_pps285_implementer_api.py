@@ -9,6 +9,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from backend.db import Database
+from backend.main import create_app
 from backend.models import Artifact, ArtifactConfirmation, Project, ProjectRun
 from backend.public_events import question_asked_event
 from backend.repository import _append_event_in_transaction
@@ -129,6 +131,7 @@ def test_implementer_skill_uses_only_confirmed_inputs_at_the_saved_approved_vers
     app = make_app(tmp_path)
     with TestClient(app) as client:
         sign_in(client)
+        owner_cookies = dict(client.cookies)
         project_id, body, before = start(client, claude)
         run_id = before["id"]
         assert "ровно один элемент questions" in claude.prompts[0]
@@ -194,6 +197,13 @@ def test_implementer_skill_uses_only_confirmed_inputs_at_the_saved_approved_vers
         sign_in(client, "beta@example.com")
         assert client.post(second_url, json={}).status_code == 404
         assert client.get(second_url + "/zip").status_code == 404
+
+    fresh_app = create_app(Database(app.state.database.url), app.state.settings)
+    with TestClient(fresh_app, cookies=owner_cookies) as reopened:
+        assert reopened.get(second_url).json() == second_meta
+        stored = reopened.get(second_url + "/zip")
+        assert stored.status_code == 200
+        assert hashlib.sha256(stored.content).hexdigest() == second_meta["sha256"]
 
 
 @pytest.mark.parametrize("split_transport", [False, True])
