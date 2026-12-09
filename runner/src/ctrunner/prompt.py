@@ -6,6 +6,7 @@ from typing import Final
 from ctrunner.protocol import JsonValue, MessageCmd
 
 BLOCK_TITLE: Final = "Роли / Этап / Входные файлы:"
+OUTPUT_TITLE: Final = "Контракт итогового файла (доверенные параметры оркестратора):"
 _LINE_BREAK_RE: Final = re.compile(r"\r\n|[\n\r\x0b\x0c\x85  ]")
 
 
@@ -24,9 +25,20 @@ def task_prompt(cmd: MessageCmd) -> str:
     if cmd.input_files:
         lines.append("Входные файлы (относительно /workspace/project):")
         lines.extend(f"- {_one_line(p)}" for p in cmd.input_files)
-    if not lines:
-        return cmd.text
-    return "\n".join([cmd.text, "", BLOCK_TITLE, *lines])
+    result = cmd.text if not lines else "\n".join([cmd.text, "", BLOCK_TITLE, *lines])
+    if cmd.output is None:
+        return result
+    output = cmd.output
+    contract = [
+        OUTPUT_TITLE,
+        f"- Канонический Markdown: {_one_line(output.canonical_path)}",
+        f"- DOCX для выдачи: {_one_line(output.export_path)}",
+        f"- Генератор: {_one_line(output.generator)}",
+        "Сначала сохрани полный итоговый Markdown. Затем обязательно вызови Bash-команду:",
+        f"ctrunner-docx build --input {_one_line(output.canonical_path)} --output {_one_line(output.export_path)}",
+        "Не создавай свой converter и не устанавливай пакеты. Не объявляй результат готовым при ошибке команды.",
+    ]
+    return "\n".join([result, "", *contract])
 
 
 def turn_started_payload(prompt: str, cmd: MessageCmd) -> dict[str, JsonValue]:
@@ -38,4 +50,11 @@ def turn_started_payload(prompt: str, cmd: MessageCmd) -> dict[str, JsonValue]:
         payload["stage"] = cmd.stage
     if cmd.input_files:
         payload["input_files"] = list(cmd.input_files)
+    if cmd.output is not None:
+        payload["output"] = {
+            "format": cmd.output.format,
+            "canonical_path": cmd.output.canonical_path,
+            "export_path": cmd.output.export_path,
+            "generator": cmd.output.generator,
+        }
     return payload

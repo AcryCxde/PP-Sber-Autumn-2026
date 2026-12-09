@@ -261,6 +261,7 @@ async def run(cfg: RunnerConfig) -> int:
                 save_state=partial(save_state, state_file),
                 commit=partial(commit_turn, cfg.project_dir),
                 file_facts=partial(read_file_facts, cfg.project_dir),
+                project_dir=cfg.project_dir,
                 turn_kinds=partial(kinds_of_turn, events),
                 open_questions=partial(open_questions, events),
             )

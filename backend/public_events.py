@@ -31,6 +31,8 @@ SAFE_FAILURE_CODES = {
     "ai_models_unavailable",
     "ai_model_request_failed",
     "artifact_save_failed",
+    "output_contract_failed",
+    "output_format_unavailable",
     "container_read",
     "database",
     "encoding",

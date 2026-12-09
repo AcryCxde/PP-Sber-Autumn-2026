@@ -32,7 +32,7 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk.types import SyncHookJSONOutput
 
-from ctrunner.checkpoint import CheckpointError, FileFact, checkpoint_payload
+from ctrunner.checkpoint import CheckpointError, CheckpointFailure, FileFact, checkpoint_payload
 from ctrunner.diag import diag
 from ctrunner.eventlog import Event
 from ctrunner.guard import Allow, Deny, Policy, Verdict, check
@@ -45,6 +45,7 @@ from ctrunner.protocol import (
     ForkAnswerCmd,
     JsonValue,
     MessageCmd,
+    OutputSpec,
     StopCmd,
     question_texts,
 )
@@ -131,6 +132,7 @@ class Session:
         file_facts: Callable[[str], Mapping[str, FileFact]] = _no_facts,
         poll_s: float = 1.0,
         heartbeat_s: float = 10.0,
+        project_dir: Path | None = None,
         resolve: Callable[[Path], Path] = _realpath,
     ) -> None:
         self._log = log
@@ -141,6 +143,7 @@ class Session:
         self._stall_after_s = stall_after_s
         self._poll_s = poll_s
         self._heartbeat_s = heartbeat_s
+        self._project_dir = project_dir or Path.cwd()
         self._resolve = resolve
         self._saved = state
         self._save_state = save_state
@@ -353,6 +356,9 @@ class Session:
     async def _commit(self, client: SdkClient, turn_id: str) -> None:
         self._touch()
         try:
+            output = self._committing().cmd.output
+            if output is not None:
+                await asyncio.to_thread(self._validate_output, output)
             sha = await asyncio.to_thread(self._commit_turn, turn_id)
         except CheckpointError as error:
             detail = self._redactor.text(error.detail)
@@ -364,6 +370,34 @@ class Session:
             self._last_sha = sha
             self._state, effects = on_committed(self._committing())
         await self._apply(client, effects)
+
+    def _validate_output(self, output: OutputSpec) -> None:
+        project_root = self._resolve(self._project_dir)
+        canonical = self._resolve(project_root / output.canonical_path)
+        exported = self._resolve(project_root / output.export_path)
+        try:
+            if canonical.parent.parent != project_root or exported.parent.parent != project_root:
+                raise ValueError("unsafe_output_path")
+            if not canonical.is_file() or canonical.is_symlink():
+                raise ValueError("canonical_missing")
+            if not exported.is_file() or exported.is_symlink():
+                raise ValueError("docx_missing")
+            source = canonical.read_bytes()
+            if not source or len(source) > 2 * 1024 * 1024 or b"\x00" in source:
+                raise ValueError("canonical_invalid")
+            source.decode("utf-8")
+            if exported.stat().st_size > 20 * 1024 * 1024:
+                raise ValueError("docx_too_large")
+            completed = subprocess.run(
+                ["ctrunner-docx", "validate", "--input", output.canonical_path,
+                 "--output", output.export_path],
+                cwd=project_root, check=False, capture_output=True, text=True,
+                timeout=30,
+            )
+            if completed.returncode != 0:
+                raise ValueError("docx_invalid")
+        except (OSError, UnicodeError, subprocess.SubprocessError, ValueError) as error:
+            raise CheckpointError(CheckpointFailure.FAILED, f"output_contract:{error}") from error
 
     def _facts_of(self, sha: str) -> Mapping[str, FileFact]:
         """Размер и sha256 файлов коммита. Не прочиталось — события артефактов уйдут без них."""

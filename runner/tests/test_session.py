@@ -25,7 +25,7 @@ from ctrunner.checkpoint import CheckpointError, CheckpointFailure, FileFact
 from ctrunner.eventlog import Event, EventLog, kinds_of_turn, open_questions
 from ctrunner.guard import Policy
 from ctrunner.inbox import Inbox, put
-from ctrunner.protocol import EventKind, JsonValue, MessageCmd
+from ctrunner.protocol import EventKind, JsonValue, MessageCmd, OutputSpec
 from ctrunner.recovery import Continue, Finalize, GiveUp, ResumeMode
 from ctrunner.redact import Redactor
 from ctrunner.session import Exit, Session
@@ -129,6 +129,7 @@ class Env:
             save_state=self._save,
             commit=commit or self.commit,
             file_facts=file_facts or (lambda sha: {}),
+            project_dir=self.project,
             turn_kinds=lambda turn_id: kinds_of_turn(self.events, turn_id),
             open_questions=lambda turn_id: open_questions(self.events, turn_id),
         )
@@ -445,6 +446,48 @@ async def test_command_during_commit_is_queued_and_turn_waits(tmp_path: Path) ->
         assert load_state(env.state_file).queue == ()
     finally:
         gate.release.set()
+        env.log.close()
+
+
+async def test_docx_output_is_resolved_from_project_root_not_process_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = Env(tmp_path)
+    coreteams = env.project / "coreteams"
+    coreteams.mkdir()
+    (coreteams / "result.md").write_text("# Результат\n\nГотово", encoding="utf-8")
+    (coreteams / "result.docx").write_bytes(b"valid-docx-placeholder")
+    validated: list[tuple[list[str], Path]] = []
+
+    def validate(command, *, cwd, **kwargs):
+        del kwargs
+        validated.append((command, cwd))
+        return subprocess.CompletedProcess(command, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", validate)
+    try:
+        output = OutputSpec(
+            "docx", "coreteams/result.md", "coreteams/result.docx", "coreteams-docx-node-v1"
+        )
+        put(env.inbox_dir, {
+            "id": "c1", "kind": "message", "text": "go",
+            "output": {
+                "format": output.format,
+                "canonical_path": output.canonical_path,
+                "export_path": output.export_path,
+                "generator": output.generator,
+            },
+        })
+        run = asyncio.create_task(env.session.run(FakeClient([result()])))
+        await env.wait_kind(EventKind.TURN_COMPLETED)
+        put(env.inbox_dir, {"id": "c2", "kind": "stop"})
+        assert await run is Exit.STOPPED
+        assert env.commit.turns == ["c1"]
+        assert validated == [([
+            "ctrunner-docx", "validate", "--input", "coreteams/result.md",
+            "--output", "coreteams/result.docx",
+        ], env.project.resolve())]
+    finally:
         env.log.close()
 
 

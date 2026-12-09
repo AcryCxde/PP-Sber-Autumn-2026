@@ -7,6 +7,7 @@ from ctrunner.protocol import (
     MAX_ROLES,
     ForkAnswerCmd,
     MessageCmd,
+    OutputSpec,
     ProtocolError,
     StopCmd,
     parse_command,
@@ -64,6 +65,20 @@ def test_parse_message_with_inputs() -> None:
     )
 
 
+def test_parse_message_with_docx_output_contract() -> None:
+    raw = _message(output={
+        "format": "docx",
+        "canonical_path": "coreteams/result.md",
+        "export_path": "coreteams/result.docx",
+        "generator": "coreteams-docx-node-v1",
+    })
+    assert parse_command(raw) == MessageCmd(
+        "c", "go", output=OutputSpec(
+            "docx", "coreteams/result.md", "coreteams/result.docx", "coreteams-docx-node-v1"
+        )
+    )
+
+
 def test_message_inputs_are_optional_and_null_means_absent() -> None:
     raw = {"id": "c1", "kind": "message", "text": "go", "roles": None, "stage": None,
            "input_files": None}  # fmt: skip
@@ -97,6 +112,11 @@ def _message(**extra: object) -> dict[str, object]:
         {"input_files": ["a\nb"]},
         {"input_files": ["x" * (MAX_INPUT_PATH_LEN + 1)]},
         {"input_files": [f"f{i}" for i in range(MAX_INPUT_FILES + 1)]},
+        {"output": {}},
+        {"output": {"format": "pdf", "canonical_path": "coreteams/a.md", "export_path": "coreteams/a.docx", "generator": "coreteams-docx-node-v1"}},
+        {"output": {"format": "docx", "canonical_path": "../a.md", "export_path": "a.docx", "generator": "coreteams-docx-node-v1"}},
+        {"output": {"format": "docx", "canonical_path": "coreteams/a.md", "export_path": "coreteams/b.docx", "generator": "coreteams-docx-node-v1"}},
+        {"output": {"format": "docx", "canonical_path": "coreteams/a.md", "export_path": "coreteams/a.docx", "generator": "other"}},
     ],
 )
 def test_rejects_bad_message_inputs(extra: dict[str, object]) -> None:

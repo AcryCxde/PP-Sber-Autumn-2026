@@ -177,12 +177,11 @@ def test_skill_source_must_be_final_and_completed(tmp_path, claude):
         sign_in(client)
         project_id, _, run = _start(client, claude, stage_id="options")
         final = _document(run)
-        extra = _document(run, "notes/extra.md")
-        assert extra["stageId"] == final["stageId"] and extra["documentId"] != final["documentId"]
-        for artifact in (_document(run, "understand"), extra):
-            _approve(client, project_id, run, artifact)
-            response = client.post(_skill_url(project_id, run, artifact), json=RULES)
-            assert response.status_code == 409 and response.json()["code"] == "skill_not_available", response.text
+        assert {item["documentId"] for item in run["artifacts"]} == {"understand", "options"}
+        artifact = _document(run, "understand")
+        _approve(client, project_id, run, artifact)
+        response = client.post(_skill_url(project_id, run, artifact), json=RULES)
+        assert response.status_code == 409 and response.json()["code"] == "skill_not_available", response.text
         _approve(client, project_id, run, final)
 
         async def late_question():

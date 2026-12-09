@@ -1,5 +1,5 @@
 from ctrunner.prompt import task_prompt, turn_started_payload
-from ctrunner.protocol import MessageCmd
+from ctrunner.protocol import MessageCmd, OutputSpec
 
 
 def test_without_inputs_prompt_is_text_as_is() -> None:
@@ -34,6 +34,19 @@ def test_line_breaks_in_roles_and_stage_cannot_forge_prompt_lines() -> None:
         "Входные файлы (относительно /workspace/project):",
         "- p\\nq",
     ]
+
+
+def test_docx_contract_is_rendered_and_journaled() -> None:
+    output = OutputSpec(
+        "docx", "coreteams/result.md", "coreteams/result.docx", "coreteams-docx-node-v1"
+    )
+    cmd = MessageCmd("c1", "go", output=output)
+    prompt = task_prompt(cmd)
+    assert "ctrunner-docx build --input coreteams/result.md --output coreteams/result.docx" in prompt
+    assert turn_started_payload(prompt, cmd)["output"] == {
+        "format": "docx", "canonical_path": "coreteams/result.md",
+        "export_path": "coreteams/result.docx", "generator": "coreteams-docx-node-v1",
+    }
 
 
 def test_started_payload_has_inputs_only_when_given() -> None:

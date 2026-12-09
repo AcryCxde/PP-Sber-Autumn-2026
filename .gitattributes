@@ -1,3 +1,7 @@
 # Review application sources; keep downloadable historical/generated HTML available.
 web-demo/CoreTeams-*.html linguist-generated=true
 web-demo/archive/html/*.html linguist-generated=true
+
+# Executable Node tools are copied into Linux runner images and require LF shebangs.
+runner/document-tools/docx/**/*.mjs text eol=lf
+runner/document-tools/docx/package*.json text eol=lf

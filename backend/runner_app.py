@@ -26,6 +26,7 @@ class RunnerBridge:
         self.transport = transport
         self._tokens: dict[str, str] = {}
         self._connections: set[str] = set()
+        self._capabilities: dict[str, frozenset[str]] = {}
         self._monitor: asyncio.Task[None] | None = None
         self.poll_seconds = poll_seconds
         self.heartbeat_timeout = heartbeat_timeout
@@ -46,6 +47,9 @@ class RunnerBridge:
 
     def is_connected(self, project: str) -> bool:
         return project in self._connections
+
+    def supports(self, project: str, capability: str) -> bool:
+        return capability in self._capabilities.get(project, frozenset())
 
     async def start(self) -> None:
         if self._monitor is None:
@@ -87,6 +91,10 @@ class RunnerBridge:
             if project in self._connections:
                 raise TransportError("project_already_connected")
             self._connections.add(project)
+            capabilities = hello.get("capabilities")
+            self._capabilities[project] = frozenset(
+                key for key, enabled in capabilities.items() if enabled is True
+            ) if isinstance(capabilities, dict) else frozenset()
             registered = True
             acked = self.transport.hello(project)
             if hello["last_seq"] < acked:
@@ -119,6 +127,7 @@ class RunnerBridge:
                 await asyncio.gather(*tasks, return_exceptions=True)
             if registered:
                 self._connections.discard(project)
+                self._capabilities.pop(project, None)
 
     async def _receive(self, websocket: WebSocket, project: str, *, supports_rejection: bool = False) -> None:
         while True:

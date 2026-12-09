@@ -254,7 +254,7 @@ class RunnerTransport:
 
     def message(self, project: str, run_id: str, client_request_id: str, text: str,
                 *, roles: list[str] | None = None, stage: str | None = None,
-                input_files: list[str] | None = None,
+                input_files: list[str] | None = None, output: dict[str, str] | None = None,
                 backend_run_id: str | None = None) -> dict[str, Any]:
         _id(run_id)
         if (not isinstance(project, str) or not project or not isinstance(text, str) or not text
@@ -270,8 +270,19 @@ class RunnerTransport:
                 raise TransportError("invalid_input_files")
             for path in input_files:
                 _path(path)
+        if output is not None:
+            if set(output) != {"format", "canonical_path", "export_path", "generator"}:
+                raise TransportError("invalid_output")
+            if output.get("format") != "docx" or output.get("generator") != "coreteams-docx-node-v1":
+                raise TransportError("invalid_output")
+            canonical = _path(output.get("canonical_path"))
+            exported = _path(output.get("export_path"))
+            if not canonical.startswith("coreteams/") or not canonical.endswith(".md"):
+                raise TransportError("invalid_output")
+            if exported != canonical.removesuffix(".md") + ".docx":
+                raise TransportError("invalid_output")
         command = {"v": 1, "type": "command", "id": run_id, "kind": "message", "text": text}
-        for name, value in (("roles", roles), ("stage", stage), ("input_files", input_files)):
+        for name, value in (("roles", roles), ("stage", stage), ("input_files", input_files), ("output", output)):
             if value is not None:
                 command[name] = value
         with self._db() as db:

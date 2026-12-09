@@ -79,8 +79,8 @@ def wait_run(client: TestClient, project_id: str, run_id: str, statuses=("comple
     raise AssertionError(f"Run {run_id} did not finish: {run}")
 
 
-def started_project(client: TestClient, claude: FakeClaude) -> tuple[str, dict, dict]:
-    body = plan()
+def started_project(client: TestClient, claude: FakeClaude, **changes) -> tuple[str, dict, dict]:
+    body = plan(**changes)
     project_id = post(client, "projects", body).json()["id"]
     claude.writes.append([
         ("coreteams/understand.md", "# Разбор задачи\nФакты"),
@@ -147,6 +147,8 @@ def test_initial_run_saves_stage_documents_and_replays_by_key(tmp_path, claude) 
         claude.writes.append([
             ("coreteams/understand.md", "# Разбор задачи\nФакты"),
             ("coreteams/options.md", "# Варианты решения\nВариант А"),
+            ("coreteams/_work/editor-draft.md", "# Служебный черновик"),
+            ("project/roles/editor/context.md", "# [Role]: Private Context"),
             ("notes/extra.md", "Черновик"),
         ])
         run_body = {**body, "stageId": "understand", "fileIds": [file_id]}
@@ -164,7 +166,7 @@ def test_initial_run_saves_stage_documents_and_replays_by_key(tmp_path, claude) 
     docs = {(item["stageId"], item["documentId"]): item for item in run["artifacts"]}
     assert docs[("understand", "understand")]["title"] == "Разбор задачи"
     assert docs[("options", "options")]["content"] == "# Варианты решения\nВариант А"
-    assert docs[("understand", "notes/extra.md")]["version"] == 1
+    assert set(docs) == {("understand", "understand"), ("options", "options")}
     assert all(item["saved"] and item["savedAt"].endswith("Z") for item in run["artifacts"])
     assert [message["role"] for message in run["messages"]] == ["user", "facilitator"]
     assert run["usage"] == {"requests": 1, "computeSeconds": 1.25, "cost": 0.0123, "currency": "USD"}
@@ -255,6 +257,14 @@ def test_answers_continue_the_same_run(tmp_path, claude) -> None:
     assert claude.prompts[1] == "До 1 млн"
     assert repeat.status_code == 200 and repeat.json()["id"] == run_id
     assert len(claude.prompts) == 2
+
+
+def test_invalid_output_format_is_rejected(tmp_path) -> None:
+    with TestClient(make_app(tmp_path)) as client:
+        sign_in(client)
+        response = post(client, "projects", plan(outputFormat="exe"))
+    assert response.status_code == 422
+    assert response.json()["code"] == "invalid_output_format"
 
 
 def test_approval_receipt_and_zip_for_exact_version(tmp_path, claude) -> None:

@@ -58,6 +58,13 @@ def _cmd_json(cmd: MessageCmd) -> dict[str, JsonValue]:
         doc["stage"] = cmd.stage
     if cmd.input_files:
         doc["input_files"] = list(cmd.input_files)
+    if cmd.output is not None:
+        doc["output"] = {
+            "format": cmd.output.format,
+            "canonical_path": cmd.output.canonical_path,
+            "export_path": cmd.output.export_path,
+            "generator": cmd.output.generator,
+        }
     return doc
 
 

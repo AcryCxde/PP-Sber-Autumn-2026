@@ -1,4 +1,12 @@
 # Контейнер проекта: runner + Claude Code (бинарник внутри claude-agent-sdk) + Core Team Framework.
+FROM node:24.11.1-bookworm-slim AS docx
+WORKDIR /opt/coreteams-docx
+COPY document-tools/docx/package.json document-tools/docx/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+COPY document-tools/docx/src ./src
+COPY document-tools/docx/test ./test
+RUN npm test
+
 FROM python:3.12-slim
 
 ARG CTF_REPO=https://github.com/noxxer/core-team
@@ -7,6 +15,11 @@ ARG CTF_COMMIT=416507a31409be1f63c939577d715ec63b61fc06
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git jq gawk diffutils curl procps ca-certificates \
  && rm -rf /var/lib/apt/lists/*
+
+COPY --from=docx /usr/local/bin/node /usr/local/bin/node
+COPY --from=docx /opt/coreteams-docx /opt/coreteams-docx
+RUN ln -s /opt/coreteams-docx/src/cli.mjs /usr/local/bin/ctrunner-docx \
+ && chmod 0555 /opt/coreteams-docx/src/cli.mjs /usr/local/bin/ctrunner-docx
 
 RUN git clone -q "$CTF_REPO" /tmp/ctf && git -C /tmp/ctf checkout -q "$CTF_COMMIT" \
  && mkdir -p /opt/ctf && cp -R /tmp/ctf/.claude /opt/ctf/.claude && rm -rf /tmp/ctf

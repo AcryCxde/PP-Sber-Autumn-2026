@@ -43,7 +43,8 @@ def feed(path: Path, after: int = 0) -> JournalFeed:
 def test_hello_shape() -> None:
     msg = hello_message(project_id="demo-a", runner_version="0.1.0", session_id=None, last_seq=41)
     assert msg == {"v": 1, "type": "hello", "project_id": "demo-a", "runner_version": "0.1.0",
-                   "session_id": None, "last_seq": 41}  # fmt: skip
+                   "session_id": None, "last_seq": 41,
+                   "capabilities": {"docx_export_v1": True}}  # fmt: skip
 
 
 def test_parse_welcome() -> None:
