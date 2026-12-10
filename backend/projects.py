@@ -319,7 +319,10 @@ def stage_phase(project: Project, runs: list[StageRun]) -> tuple[str, StageRun |
         return ("waiting" if last.cli_question_id else "working"), last
     if last.run.status == "completed":
         if last.question is not None:
-            if last.checklist_question or len(last.question) != 1 or last.link.transport_run_id is None:
+            legacy_agent_question = last.link.transport_run_id is None and any(
+                item.link.kind == "facilitate" for item in runs
+            )
+            if last.checklist_question or len(last.question) != 1 or legacy_agent_question:
                 return "failed", last
             return "waiting", last
         return ("review" if last.content else "failed"), last
