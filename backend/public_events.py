@@ -39,6 +39,7 @@ SAFE_FAILURE_CODES = {
     "size",
     "transport_conflict",
     "runner_question_unavailable",
+    "cli_question_timeout",
     "backend_task_cancelled",
     "claude_cli_failed",
     "claude_request_failed",

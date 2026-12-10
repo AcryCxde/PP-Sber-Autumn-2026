@@ -160,6 +160,10 @@ export const api = {
   },
   removeFile: (id: string, fileId: string) =>
     request<Project>(`/api/projects/${id}/files/${fileId}`, { method: 'DELETE' }),
+  saveCliAnswer: (id: string, runId: string, questionId: string, answer: string, requestId: string) =>
+    request<Project>(`/api/projects/${id}/cli-answer`, {
+      method: 'POST', ...json({ run_id: runId, question_id: questionId, answer, request_id: requestId }),
+    }),
   saveTransitionAnswer: (id: string, runId: string, answer: string) =>
     request<Project>(`/api/projects/${id}/transition-answer`, { method: 'POST', ...json({ run_id: runId, answer }) }),
   approve: (id: string, runId?: string) =>

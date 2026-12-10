@@ -106,6 +106,7 @@ function TransitionQuestion({ gate, onSave, onApprove, onRevise }: {
 }
 
 const ERROR_TEXT: Record<string, string> = {
+  cli_question_timeout: 'Время ожидания ответа истекло. Повторите этап, чтобы продолжить.',
   runner_question_unavailable: 'Команда не смогла открыть вопрос в текущем запуске. Повторите этап.',
   claude_session_unavailable: 'Контекст Claude недоступен. Повторный запуск начнёт этап заново с полным заданием.',
   gateway_busy: 'Сервер сейчас занят другими запусками.',
@@ -314,6 +315,8 @@ export function Workspace({ project, setProject, update, reload }: {
   const [viewedStage, setViewedStage] = useState<number | null>(null);
   const [revising, setRevising] = useState(false);
   const [pending, setPending] = useState<{ id: string; kind: 'stage' | 'revision' | 'answer'; text?: string; answers?: string[]; questionId?: string | null } | null>(null);
+  const cliAnswerRequest = useRef<{ questionId: string; answer: string; id: string } | null>(null);
+  const [savingCliAnswer, setSavingCliAnswer] = useState(false);
   const [answerError, setAnswerError] = useState<string | null>(null);
   const [liveLog, setLiveLog] = useState<{ run: string | null; items: ProjectChatMessage[] }>({ run: null, items: [] });
   const [progress, setProgress] = useState<{ run: string; label: string } | null>(null);
@@ -328,7 +331,7 @@ export function Workspace({ project, setProject, update, reload }: {
   const phase = project.phase;
   const activeRun = project.active_run_id;
   const live = liveLog.run === activeRun ? liveLog.items : [];
-  const sending = pending !== null;
+  const sending = pending !== null || savingCliAnswer;
   const waitingLabel = progress && progress.run === activeRun ? progress.label : 'Фасилитатор разбирает задачу';
 
   // Ход текущего запуска: подписка на события run и перечитывание проекта по завершении.
@@ -369,7 +372,7 @@ export function Workspace({ project, setProject, update, reload }: {
           return items.some((item) => item.id === message.id) ? previous : { run: activeRun, items: [...items, message] };
         });
       }
-      if (event.type === 'run.completed' || event.type === 'run.failed' || event.type === 'run.outcome_unknown') {
+      if (event.type === 'question.asked' || event.type === 'run.completed' || event.type === 'run.failed' || event.type === 'run.outcome_unknown') {
         void reload();
       }
     });
@@ -404,6 +407,30 @@ export function Workspace({ project, setProject, update, reload }: {
     if (kind === 'answer') setAnswerError(null);
     const request = { id: crypto.randomUUID(), kind, text, answers, questionId: kind === 'answer' ? project.question_id : undefined };
     setPending((current) => current ?? request);
+  };
+
+  const submitAnswer = async (answers: string[]) => {
+    if (!activeRun || !project.question_id) {
+      sendRun('answer', undefined, answers);
+      return;
+    }
+    const questionId = project.question_id;
+    const answer = answers[0];
+    const previous = cliAnswerRequest.current;
+    const requestId = previous?.questionId === questionId && previous.answer === answer
+      ? previous.id : crypto.randomUUID();
+    cliAnswerRequest.current = { questionId, answer, id: requestId };
+    setSavingCliAnswer(true);
+    setAnswerError(null);
+    try {
+      await api.saveCliAnswer(project.id, activeRun, questionId, answer, requestId);
+      await reload();
+    } catch (error) {
+      setAnswerError(errorText(error, 'Не удалось сохранить ответ.'));
+      await reload();
+    } finally {
+      setSavingCliAnswer(false);
+    }
   };
 
   const call = async (action: () => Promise<Project>, fallback: string) => {
@@ -553,8 +580,8 @@ export function Workspace({ project, setProject, update, reload }: {
         {sending && <Thinking label={socket.status === 'connected' ? 'Передаём ваш ответ фасилитатору' : 'Восстанавливаем соединение'} />}
         <div hidden={sending}>
           <ChatBubble role="facilitator">
-            <Waiting key={project.question_id ?? project.runs_count} project={project} connected={socket.status === 'connected'} error={answerError}
-              onAnswer={(answers) => sendRun('answer', undefined, answers)} />
+            <Waiting key={project.question_id ?? project.runs_count} project={project} connected={!sending && socket.status === 'connected'} error={answerError}
+              onAnswer={(answers) => void submitAnswer(answers)} />
           </ChatBubble>
         </div>
       </>

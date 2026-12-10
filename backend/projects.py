@@ -12,8 +12,9 @@ from datetime import UTC, datetime
 from decimal import Decimal
 import re
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -54,6 +55,7 @@ class StageRun:
     activity: tuple[dict[str, Any], ...] = ()
     queued_questions: tuple[str, ...] = ()
     checklist_question: bool = False
+    cli_question_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +132,9 @@ async def stage_runs(session: AsyncSession, project: Project) -> list[StageRun]:
     # Документ этапа — последнее сообщение запуска: до него Claude пишет промежуточные реплики.
     contents: dict[str, str] = {}
     questions: dict[str, list[dict[str, Any]]] = {}
+    cli_question_ids: dict[str, str] = {}
+    cli_evidence = {run.id: link.confirmed_answer for link, run in rows
+                    if (link.confirmed_answer or {}).get("cliSameRun")}
     activity: dict[str, list[dict[str, Any]]] = {}
     if run_ids:
         for event in await session.scalars(
@@ -140,6 +145,18 @@ async def stage_runs(session: AsyncSession, project: Project) -> list[StageRun]:
             projected = project_public_event_data({**event.payload, "type": event.type})
             if event.type == "question.asked" and "questions" in projected:
                 questions[event.run_id] = projected["questions"]
+                if event.run_id in cli_evidence:
+                    question_id = cli_question_id(event)
+                    cli_question_ids[event.run_id] = question_id
+                    response = (cli_evidence[event.run_id].get("cliAnswers") or {}).get(question_id)
+                    if response:
+                        history = activity.setdefault(event.run_id, [])
+                        history.append({"seq": f"{event.seq}:question", "role": "facilitator",
+                                        "text": response["question"]})
+                        history.append({"seq": f"{event.seq}:answer", "role": "user",
+                                        "text": response["answer"]})
+                        questions.pop(event.run_id)
+                        cli_question_ids.pop(event.run_id)
             elif event.type == "message.created" and projected.get("content", "").strip():
                 text = projected["content"].strip()
                 role = projected.get("role")
@@ -167,6 +184,9 @@ async def stage_runs(session: AsyncSession, project: Project) -> list[StageRun]:
     for link, run in rows:
         content = contents.get(run.id)
         question = questions.get(run.id)
+        active_cli_question = cli_question_ids.get(run.id) if run.status in ACTIVE_RUN_STATUSES else None
+        if run.id in cli_evidence and not active_cli_question:
+            question = None
         queued: tuple[str, ...] = ()
         checklist_question = False
         if agent_led:
@@ -189,12 +209,15 @@ async def stage_runs(session: AsyncSession, project: Project) -> list[StageRun]:
                             for text in list(queue.values())[:1]
                         ]
             queued = tuple(queue.values())
-        result.append(StageRun(link, run, content, question, tuple(activity.get(run.id, ())), queued, checklist_question))
+        result.append(StageRun(link, run, content, question, tuple(activity.get(run.id, ())), queued,
+                               checklist_question, active_cli_question))
     return result
 
 
 def accepted_items(link: ProjectRun, run: Run) -> list[dict[str, str]]:
     evidence = link.confirmed_answer or {}
+    if evidence.get("cliSameRun"):
+        return list((evidence.get("cliAnswers") or {}).values())
     if evidence.get("accepted") or (run.status == "completed" and "accepted" not in evidence):
         return evidence.get("items", [])
     return []
@@ -258,9 +281,9 @@ def stage_chat(runs: list[StageRun], active: StageRun | None) -> list[dict[str, 
 
         if item.link.display_text:
             append("input", role="user", text=item.link.display_text)
-        if item is active and item.run.status in ACTIVE_RUN_STATUSES:
-            continue  # Активные сообщения клиент получает из replay WebSocket.
         for event in item.activity:
+            if item is active and item.run.status in ACTIVE_RUN_STATUSES and isinstance(event["seq"], int):
+                continue  # Активные сообщения клиент получает из replay WebSocket.
             if event.get("role") == "facilitator" and event.get("text") == item.content:
                 if item.checklist_question or not item.question or all(question["text"] in item.content for question in item.question):
                     continue  # Документ и вопрос имеют отдельное представление.
@@ -283,10 +306,10 @@ def stage_phase(project: Project, runs: list[StageRun]) -> tuple[str, StageRun |
         return "idle", None
     last = current[-1]
     if last.run.status in ACTIVE_RUN_STATUSES:
-        return "working", last
+        return ("waiting" if last.cli_question_id else "working"), last
     if last.run.status == "completed":
         if last.question is not None:
-            if last.checklist_question:
+            if last.checklist_question or last.link.transport_run_id is None:
                 return "failed", last
             return "waiting", last
         return ("review" if last.content else "failed"), last
@@ -365,16 +388,18 @@ def project_detail(project: Project, runs: list[StageRun]) -> dict[str, Any]:
             {"id": item.id, "name": item.name, "size_bytes": item.size_bytes}
             for item in project.files
         ],
-        "active_run_id": last.run.id if phase == "working" and last else None,
+        "active_run_id": last.run.id if last and (phase == "working" or last.cli_question_id) else None,
         "question": last.question if phase == "waiting" and last else None,
-        "question_id": last.run.id if phase == "waiting" and last else None,
-        "technical_run_id": last.link.transport_run_id if last else None,
+        "question_id": (last.cli_question_id or last.run.id) if phase == "waiting" and last else None,
+        "technical_run_id": (
+            last.run.id if (last.link.confirmed_answer or {}).get("cliSameRun") else last.link.transport_run_id
+        ) if last else None,
         "pending_question_count": len(last.queued_questions) if phase == "waiting" and last and last.checklist_question else 0,
         "facilitator_history": facilitator_history,
         "chat": stage_chat(runs, last),
         "transition_gate": gate,
         "error_code": (
-            last.run.error_code or ("runner_question_unavailable" if last.checklist_question else None)
+            last.run.error_code or ("runner_question_unavailable" if last.question else None)
         ) if phase == "failed" and last else None,
         "cost_usd": cost_usd,
         "duration_ms": duration_ms,
@@ -415,7 +440,7 @@ async def prepare_run(
     if kind == "answer":
         if phase != "waiting" or last is None or not last.question:
             raise ProjectRunError("project_state_conflict", "Сейчас команда не ждёт ответа.")
-        if question_id != last.run.id:
+        if last.cli_question_id or question_id != last.run.id:
             raise ProjectRunError("stale_question", "Вопрос изменился. Обновите проект и ответьте на текущий вопрос.")
         values = [value.strip() for value in answers] if answers is not None else [text]
         if len(values) != len(last.question) or not all(values):
@@ -486,6 +511,44 @@ async def prepare_run(
     context_mode = "reset" if conversation.context_state == "unavailable" and kind != "answer" else "resume"
     return PreparedRun(conversation.id, content, context_mode, project.stage,
                        text if starting_dialogue or kind in {"answer", "revision"} else None, confirmed_answer)
+
+
+def cli_question_id(event: Event) -> str:
+    return str(uuid5(NAMESPACE_URL, f"coreteams:cli-question:{event.run_id}:{event.seq}"))
+
+
+async def save_cli_answer(
+    session: AsyncSession, project: Project, *, run_id: str, question_id: str, answer: str, request_id: str,
+) -> None:
+    answer = answer.strip().replace("\x00", "\ufffd")
+    if not answer:
+        raise ProjectRunError("incomplete_answers", "Введите ответ на вопрос команды.")
+    # Acquire the same Run row lock used by finalization, including on SQLite.
+    await session.execute(update(Run).where(
+        Run.id == run_id,
+        Run.conversation_id == project.conversation_id,
+    ).values(status=Run.status))
+    runs = await stage_runs(session, project)
+    phase, last = stage_phase(project, runs)
+    entry = next((item for item in runs if item.run.id == run_id), None)
+    if entry is not None:
+        evidence = entry.link.confirmed_answer or {}
+        answers = evidence.get("cliAnswers") or {}
+        existing = answers.get(question_id)
+        if existing and existing.get("requestId") == request_id and existing["answer"] == answer:
+            return
+        if any(response.get("requestId") == request_id for response in answers.values()):
+            raise ProjectRunError("idempotency_conflict", "Этот ключ уже использован для другого ответа.")
+    if phase != "waiting" or last is None or last is not entry or last.cli_question_id != question_id:
+        raise ProjectRunError("stale_question", "Вопрос изменился. Обновите проект и ответьте на текущий вопрос.")
+    assert last.question and len(last.question) == 1
+    entry.link.confirmed_answer = {
+        **evidence,
+        "cliAnswers": {**answers, question_id: {
+            "question": last.question[0]["text"], "answer": answer, "requestId": request_id,
+        }},
+    }
+    await session.commit()
 
 
 async def link_run(

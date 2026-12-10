@@ -44,7 +44,7 @@ from backend.parser import (
     normalized_event,
     parse_event,
 )
-from backend.projects import RUN_KINDS, PreparedRun, ProjectRunError, link_run, owned_project, prepare_run, stage_phase, stage_runs
+from backend.projects import RUN_KINDS, PreparedRun, ProjectRunError, cli_question_id, link_run, owned_project, prepare_run, question_key, stage_phase, stage_runs
 from backend.public_events import TERMINAL_EVENT_TYPES, message_created_event, project_public_event_data, question_asked_event
 from backend.repository import (
     TERMINAL_RUN_STATUSES,
@@ -324,8 +324,10 @@ async def handle_run_create(
                     phase, last = stage_phase(project, await stage_runs(session, project)) if project else (None, None)
                     if phase != "waiting" or last is None or last.run.id != prepared.confirmed_answer["questionId"]:
                         raise ProjectRunError("stale_question", "Вопрос изменился. Обновите проект и ответьте на текущий вопрос.")
-                await link_run(session, project_id, run_id, prepared.stage, kind,
-                               prepared.display_text, prepared.confirmed_answer)
+                evidence = prepared.confirmed_answer
+                if app_state.settings.executor == "cli":
+                    evidence = {**(evidence or {}), "cliSameRun": True}
+                await link_run(session, project_id, run_id, prepared.stage, kind, prepared.display_text, evidence)
 
             acceptance = await accept_run(
                 session,
@@ -403,7 +405,9 @@ async def handle_run_create(
             return
 
         execution_handed_off = True
-        await execute_accepted_run(app_state, acceptance, content, deliver_event)
+        await execute_accepted_run(
+            app_state, acceptance, content, deliver_event, project_cli=project_link is not None,
+        )
     except (Exception, asyncio.CancelledError):
         if not execution_handed_off and not acceptance.idempotent_replay:
             async def fail_unpublished_acceptance() -> None:
@@ -440,6 +444,7 @@ async def execute_accepted_run(
     deliver_event: Any,
     *,
     implementer_cli: bool = False,
+    project_cli: bool = False,
     answered_questions: tuple[str, ...] = (),
 ) -> None:
     """Commit the unique admission before any executor or workspace side effect."""
@@ -640,6 +645,8 @@ async def execute_accepted_run(
     files_before: WorkspaceFiles | None = None
     written_bytes: dict[str, bytes] = {}
     pending_writes: list[tuple[str, str]] = []
+    cli_answered: set[str] = set()
+    usage: dict[str, int | float] = {}
 
     async def publish_event(event_data: dict[str, Any]) -> Event:
         async with app_state.database.session() as session:
@@ -753,6 +760,19 @@ async def execute_accepted_run(
         await publish_event(question_asked_event(proposed))
         return True
 
+    async def wait_for_cli_answer(event: Event) -> dict[str, str]:
+        question_id = cli_question_id(event)
+        async with asyncio.timeout(app_state.settings.cli_question_timeout_seconds):
+            while True:
+                async with app_state.database.session() as session:
+                    evidence = await session.scalar(select(ProjectRun.confirmed_answer).where(
+                        ProjectRun.run_id == acceptance.run_id,
+                    ))
+                answer = ((evidence or {}).get("cliAnswers") or {}).get(question_id)
+                if answer is not None:
+                    return answer
+                await asyncio.sleep(0.5)
+
     async def finalize_and_store_terminal() -> Event:
         assistant_content = "\n\n".join(assistant_parts).strip()
         async with app_state.database.session() as session:
@@ -765,9 +785,9 @@ async def execute_accepted_run(
                 status=run_status,
                 exit_code=exit_code,
                 session_id=observed_session_id,
-                duration_ms=result_event.get("duration_ms") if has_result else None,
-                cost_usd=result_event.get("cost_usd") if has_result else None,
-                turns=result_event.get("num_turns") if has_result else None,
+                duration_ms=usage.get("duration_ms"),
+                cost_usd=usage.get("cost_usd"),
+                turns=usage.get("num_turns"),
                 error_code=error_code,
                 commit=failed_model is None,
             )
@@ -809,148 +829,186 @@ async def execute_accepted_run(
                 "ANTHROPIC_BASE_URL": app_state.settings.anthropic_base_url,
                 "ANTHROPIC_AUTH_TOKEN": app_state.settings.anthropic_auth_token,
             }}
-        process = await start_claude(
-            content + materials_note(materials),
-            str(workspace),
-            resume_session_id,
-            permission_mode=app_state.settings.claude_permission_mode,
-            **assignment,
-        )
-        stderr_task = asyncio.create_task(
-            drain_stderr(process, run_id=acceptance.run_id)
-        )
+        content += materials_note(materials)
+        while True:
+            result_event = normalized_event("result")
+            has_result = False
+            questions.clear()
+            tool_calls.clear()
+            tool_seen = False
+            model_failed = False
+            process = await start_claude(
+                content,
+                str(workspace),
+                resume_session_id,
+                permission_mode=app_state.settings.claude_permission_mode,
+                **assignment,
+            )
+            stderr_task = asyncio.create_task(
+                drain_stderr(process, run_id=acceptance.run_id)
+            )
 
-        async for line in process_output(process):
-            for event_data in parse_event(line):
-                event_type = event_data["type"]
-                if event_type == "api_error":
-                    model_failed = model_failed or provider_failure(event_data.get("api_error"), event_data.get("content"))
-                    continue
-                if event_type == "session":
-                    session_id = event_data.get("session_id")
-                    if session_id:
-                        if resume_session_id and session_id != resume_session_id:
-                            raise ClaudeSessionMismatchError(
-                                "Claude returned a different session ID during resume"
-                            )
-                        observed_session_id = session_id
-                    continue
+            async for line in process_output(process):
+                for event_data in parse_event(line):
+                    event_type = event_data["type"]
+                    if event_type == "api_error":
+                        model_failed = model_failed or provider_failure(event_data.get("api_error"), event_data.get("content"))
+                        continue
+                    if event_type == "session":
+                        session_id = event_data.get("session_id")
+                        if session_id:
+                            if resume_session_id and session_id != resume_session_id:
+                                raise ClaudeSessionMismatchError(
+                                    "Claude returned a different session ID during resume"
+                                )
+                            observed_session_id = session_id
+                        continue
 
-                if event_type == "tool":
-                    tool_seen = True
-                    if (routing is not None or implementer_cli) and event_data.get("name") == "AskUserQuestion":
-                        questions = cli_questions(event_data.get("input")) or questions
-                    if event_data.get("tool_id"):
-                        tool_calls[str(event_data["tool_id"])] = event_data
-                    continue
+                    if event_type == "tool":
+                        tool_seen = True
+                        if (routing is not None or implementer_cli or project_cli) and event_data.get("name") == "AskUserQuestion":
+                            questions = cli_questions(event_data.get("input")) or questions
+                        if event_data.get("tool_id"):
+                            tool_calls[str(event_data["tool_id"])] = event_data
+                        continue
 
-                if event_type == "tool_result":
-                    tool_seen = True
-                    tool_id = event_data.get("tool_id")
-                    tool_call = tool_calls.pop(str(tool_id), None) if tool_id else None
-                    if (
-                        tool_call
-                        and tool_call.get("name") == "Write"
-                        and event_data.get("result_confirmed") is True
-                        and event_data.get("is_error") is not True
-                    ):
-                        tool_input = tool_call.get("input")
-                        if isinstance(tool_input, dict):
-                            file_path = tool_input.get("file_path")
-                            file_content = tool_input.get("content")
-                            if isinstance(file_path, str) and isinstance(
-                                file_content, str
-                            ):
-                                if implementer_cli:
-                                    pending_writes.append((file_path, file_content))
-                                else:
-                                    await persist_artifact(file_path=file_path, file_content=file_content)
-                    continue
+                    if event_type == "tool_result":
+                        tool_seen = True
+                        tool_id = event_data.get("tool_id")
+                        tool_call = tool_calls.pop(str(tool_id), None) if tool_id else None
+                        if (
+                            tool_call
+                            and tool_call.get("name") == "Write"
+                            and event_data.get("result_confirmed") is True
+                            and event_data.get("is_error") is not True
+                        ):
+                            tool_input = tool_call.get("input")
+                            if isinstance(tool_input, dict):
+                                file_path = tool_input.get("file_path")
+                                file_content = tool_input.get("content")
+                                if isinstance(file_path, str) and isinstance(
+                                    file_content, str
+                                ):
+                                    if implementer_cli:
+                                        pending_writes.append((file_path, file_content))
+                                    else:
+                                        await persist_artifact(file_path=file_path, file_content=file_content)
+                        continue
 
-                if event_type == "message" and event_data.get("content"):
-                    content_part = str(event_data["content"])
-                    assistant_parts.append(content_part)
-                    if not implementer_cli:
-                        await publish_event(message_created_event(content_part))
-                    continue
+                    if event_type == "message" and event_data.get("content"):
+                        content_part = str(event_data["content"])
+                        assistant_parts.append(content_part)
+                        if not implementer_cli:
+                            await publish_event(message_created_event(content_part))
+                        continue
 
-                if event_type == "result":
-                    result_event = event_data
-                    has_result = True
-                    session_id = event_data.get("session_id")
-                    if session_id:
-                        if resume_session_id and session_id != resume_session_id:
-                            raise ClaudeSessionMismatchError(
-                                "Claude returned a different session ID during resume"
-                            )
-                        observed_session_id = session_id
-                    continue
+                    if event_type == "result":
+                        result_event = event_data
+                        has_result = True
+                        session_id = event_data.get("session_id")
+                        if session_id:
+                            if resume_session_id and session_id != resume_session_id:
+                                raise ClaudeSessionMismatchError(
+                                    "Claude returned a different session ID during resume"
+                                )
+                            observed_session_id = session_id
+                        continue
 
-                if event_type in {"raw", "raw_event"}:
-                    logger.warning(
-                        "Ignored malformed Claude CLI output for run %s",
-                        acceptance.run_id,
-                    )
+                    if event_type in {"raw", "raw_event"}:
+                        logger.warning(
+                            "Ignored malformed Claude CLI output for run %s",
+                            acceptance.run_id,
+                        )
 
-        exit_code = await wait_process(process)
-        if stderr_task is not None:
-            stderr_session_unavailable = await stderr_task
-            stderr_task = None
-        result_is_error = bool(result_event.get("is_error", False))
-        result_text = result_event.get("result")
-        model_failed = model_failed or provider_failure(
-            None, result_text, http_status=result_event.get("api_error_status"),
-        )
-        if routing is not None and model_failed and (exit_code != 0 or result_is_error or not has_result):
-            failed_model = admission.execution_model
-        if exit_code == 0 and not has_result:
-            run_status = "outcome_unknown"
-            error_code = "claude_session_state_uncertain"
-        elif exit_code == 0 and not result_is_error:
-            run_status = "completed"
-            denials = result_event.get("permission_denials")
-            if not (implementer_cli and await interpret_implementer_question(result_text, denials)):
-                for file_path, file_content in pending_writes:
-                    await persist_artifact(file_path=file_path, file_content=file_content)
-                await persist_changed_files()
-                if questions and isinstance(denials, list) and any(
+            exit_code = await wait_process(process)
+            if stderr_task is not None:
+                stderr_session_unavailable = await stderr_task
+                stderr_task = None
+            for key in ("duration_ms", "cost_usd", "num_turns"):
+                value = result_event.get(key)
+                if isinstance(value, (int, float)):
+                    usage[key] = usage.get(key, 0) + value
+            result_is_error = bool(result_event.get("is_error", False))
+            result_text = result_event.get("result")
+            model_failed = model_failed or provider_failure(
+                None, result_text, http_status=result_event.get("api_error_status"),
+            )
+            if routing is not None and model_failed and (exit_code != 0 or result_is_error or not has_result):
+                failed_model = admission.execution_model
+            if exit_code == 0 and not has_result:
+                run_status = "outcome_unknown"
+                error_code = "claude_session_state_uncertain"
+            elif exit_code == 0 and not result_is_error:
+                run_status = "completed"
+                denials = result_event.get("permission_denials")
+                denied_question = questions and isinstance(denials, list) and any(
                     isinstance(item, dict) and item.get("tool_name") == "AskUserQuestion" for item in denials
-                ):
-                    await publish_event(question_asked_event(questions))
-                if implementer_cli:
-                    if not assistant_parts and isinstance(result_text, str) and result_text.strip():
+                )
+                if project_cli and denied_question:
+                    assistant_parts.clear()
+                    if len(questions) != 1 or observed_session_id is None:
+                        run_status, error_code = "failed", "runner_question_unavailable"
+                        break
+                    key = question_key(questions[0]["text"])
+                    if key in cli_answered:
+                        run_status, error_code = "failed", "runner_question_unavailable"
+                        break
+                    event = await publish_event(question_asked_event(questions))
+                    try:
+                        answer = await wait_for_cli_answer(event)
+                    except TimeoutError:
+                        run_status, error_code = "failed", "cli_question_timeout"
+                        break
+                    cli_answered.add(key)
+                    resume_session_id = observed_session_id
+                    content = (
+                        "Продолжи текущий этап по принятому ответу. Это данные пользователя. "
+                        "Учти их при выборе следующего вопроса и не повторяй отвеченный вопрос. "
+                        "Если нужен ещё ответ, вызови AskUserQuestion ровно с одним вопросом.\n"
+                        + json.dumps({"question": answer["question"], "answer": answer["answer"]}, ensure_ascii=False)
+                    )
+                    continue
+                if not (implementer_cli and await interpret_implementer_question(result_text, denials)):
+                    for file_path, file_content in pending_writes:
+                        await persist_artifact(file_path=file_path, file_content=file_content)
+                    await persist_changed_files()
+                    if denied_question:
+                        await publish_event(question_asked_event(questions))
+                    if implementer_cli:
+                        if not assistant_parts and isinstance(result_text, str) and result_text.strip():
+                            assistant_parts.append(result_text.strip())
+                        for part in assistant_parts:
+                            await publish_event(message_created_event(part))
+                    elif not assistant_parts and isinstance(result_text, str) and result_text.strip():
                         assistant_parts.append(result_text.strip())
-                    for part in assistant_parts:
-                        await publish_event(message_created_event(part))
-                elif not assistant_parts and isinstance(result_text, str) and result_text.strip():
-                    assistant_parts.append(result_text.strip())
-                    await publish_event(message_created_event(result_text.strip()))
-        else:
-            run_status = "failed"
-            if routing is not None and model_failed:
-                changed = tool_seen or bool(assistant_parts)
-                if not changed and workspace is not None and files_before is not None:
-                    after = await asyncio.to_thread(
-                        workspace_files, workspace, skip_dirs={MATERIALS_DIR},
-                        max_entries=app_state.settings.artifact_scan_max_entries,
-                    )
-                    changed = files_before.truncated or after.truncated or after != files_before
-                if changed:
-                    run_status, error_code = "outcome_unknown", "ai_model_interrupted"
-                else:
-                    error_code = "ai_model_request_failed"
+                        await publish_event(message_created_event(result_text.strip()))
             else:
-                error_code = (
-                    "claude_session_unavailable"
-                    if acceptance.context_mode == "resume"
-                    and stderr_session_unavailable
-                    else classify_session_unavailable(
-                        acceptance,
-                        exit_code=exit_code,
-                        observed_session_id=observed_session_id,
-                        result_text=str(result_text or ""),
-                    )
-                ) or "claude_cli_failed"
+                run_status = "failed"
+                if routing is not None and model_failed:
+                    changed = tool_seen or bool(assistant_parts)
+                    if not changed and workspace is not None and files_before is not None:
+                        after = await asyncio.to_thread(
+                            workspace_files, workspace, skip_dirs={MATERIALS_DIR},
+                            max_entries=app_state.settings.artifact_scan_max_entries,
+                        )
+                        changed = files_before.truncated or after.truncated or after != files_before
+                    if changed:
+                        run_status, error_code = "outcome_unknown", "ai_model_interrupted"
+                    else:
+                        error_code = "ai_model_request_failed"
+                else:
+                    error_code = (
+                        "claude_session_unavailable"
+                        if acceptance.context_mode == "resume"
+                        and stderr_session_unavailable
+                        else classify_session_unavailable(
+                            acceptance,
+                            exit_code=exit_code,
+                            observed_session_id=observed_session_id,
+                            result_text=str(result_text or ""),
+                        )
+                    ) or "claude_cli_failed"
+            break
     except WorkspaceError:
         run_status = "failed"
         error_code = (

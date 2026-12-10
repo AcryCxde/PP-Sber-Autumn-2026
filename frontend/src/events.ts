@@ -168,6 +168,9 @@ function decodeSequenced(record: Record<string, unknown>): EventData | null {
       truncated: record.truncated === true,
     };
   }
+  if (type === 'question.asked') {
+    return base;
+  }
   if (type === 'run.completed') {
     return {
       ...base,
