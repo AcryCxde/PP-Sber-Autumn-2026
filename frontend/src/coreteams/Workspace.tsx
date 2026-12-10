@@ -206,77 +206,56 @@ const CUSTOM_ANSWER = Symbol('custom answer');
 function Waiting({ project, onAnswer, connected, error }: {
   project: Project; onAnswer: (answers: string[]) => void; connected: boolean; error: string | null;
 }) {
-  const questions = project.question ?? [];
-  const [picked, setPicked] = useState<Record<number, (string | typeof CUSTOM_ANSWER)[]>>({});
-  const [notes, setNotes] = useState<Record<number, string>>({});
-  const answers = questions.map((question, index) => {
-    const choices = picked[index] ?? [];
-    const custom = notes[index]?.trim() ?? '';
-    if (!question.options.length) return custom;
-    if (choices.includes(CUSTOM_ANSWER) && !custom) return '';
-    return choices.map((choice) => choice === CUSTOM_ANSWER ? custom : choice).join(', ');
-  });
-  const answered = answers.filter(Boolean).length;
-  const complete = answers.length > 0 && answered === answers.length;
+  const question = project.question?.[0];
+  const [picked, setPicked] = useState<(string | typeof CUSTOM_ANSWER)[]>([]);
+  const [note, setNote] = useState('');
+  if (!question) return null;
 
-  const toggle = (index: number, label: string | typeof CUSTOM_ANSWER, multi: boolean) => {
-    const current = picked[index] ?? [];
-    const next: (string | typeof CUSTOM_ANSWER)[] = current.includes(label)
-      ? current.filter((choice) => choice !== label)
-      : multi ? [...current, label] : [label];
-    setPicked({ ...picked, [index]: next });
+  const customSelected = picked.includes(CUSTOM_ANSWER);
+  const custom = note.trim();
+  const answer = !question.options.length
+    ? custom
+    : customSelected && !custom ? '' : picked.map((choice) => choice === CUSTOM_ANSWER ? custom : choice).join(', ');
+
+  const toggle = (choice: string | typeof CUSTOM_ANSWER) => {
+    setPicked((current) => {
+      if (current.includes(choice)) return current.filter((value) => value !== choice);
+      return question.multi_select ? [...current, choice] : [choice];
+    });
   };
 
   return (
-    <>
-      <form className="phase-callout" onSubmit={(event) => {
-        event.preventDefault();
-        if (complete && connected) onAnswer(answers);
-      }}>
-        <span className="tag amber">Нужен ваш ответ · работа на паузе</span>
-        <p className="helper">Ответьте на каждый вопрос. Если готовые варианты не подходят, выберите «Свой вариант».</p>
-        {(project.pending_question_count ?? 0) > questions.length && (
-          <p className="helper">В этой группе {questions.length} из {project.pending_question_count} открытых вопросов.</p>
-        )}
-        {questions.map((question, index) => {
-          const customSelected = (picked[index] ?? []).includes(CUSTOM_ANSWER);
-          return <div key={question.text}>
-            <h3>{question.header ? `${question.header}: ` : ''}{question.text}</h3>
-            {question.options.length > 0 && <div className="choices" role="group" aria-label={`Варианты ответа на вопрос ${index + 1}`}>
-              {question.options.map((option) => (
-                <button
-                  key={option.label}
-                  className="choice"
-                  type="button"
-                  aria-pressed={(picked[index] ?? []).includes(option.label)}
-                  onClick={() => toggle(index, option.label, question.multi_select)}
-                >
-                  <span className="check">✓</span>
-                  <div>{option.label}{option.description && <small>{option.description}</small>}</div>
-                </button>
-              ))}
-              <button className="choice" type="button" aria-pressed={customSelected} aria-expanded={customSelected}
-                onClick={() => toggle(index, CUSTOM_ANSWER, question.multi_select)}>
-                <span className="check" aria-hidden="true">✓</span>
-                <div>Свой вариант</div>
-              </button>
-            </div>}
-            {(!question.options.length || customSelected) && <label className="field">
-              <span>{questions.length === 1 ? 'Ваш ответ' : `Ваш ответ на вопрос ${index + 1}`}</span>
-              <input value={notes[index] ?? ''} onChange={(event) => setNotes({ ...notes, [index]: event.target.value })}
-                placeholder="Ответьте своими словами" maxLength={1000} />
-            </label>}
-          </div>;
-        })}
-        <div className="actions">
-          <button className="button primary" type="submit" disabled={!complete || !connected} aria-describedby="answer-progress">
-            {questions.length === 1 ? 'Отправить ответ' : 'Отправить ответы'}
+    <form className="phase-callout" onSubmit={(event) => {
+      event.preventDefault();
+      if (answer && connected) onAnswer([answer]);
+    }}>
+      <span className="tag amber">Нужен ваш ответ · работа на паузе</span>
+      <h3>{question.header ? `${question.header}: ` : ''}{question.text}</h3>
+      {question.options.length > 0 && <div className="choices" role="group" aria-label="Варианты ответа">
+        {question.options.map((option) => (
+          <button key={option.label} className="choice" type="button"
+            aria-pressed={picked.includes(option.label)} onClick={() => toggle(option.label)}>
+            <span className="check" aria-hidden="true">✓</span>
+            <div>{option.label}{option.description && <small>{option.description}</small>}</div>
           </button>
-        </div>
-        <p id="answer-progress" className="helper" role="status">{connected ? `Отвечено ${answered} из ${questions.length}` : 'Восстанавливаем соединение…'}</p>
-        {error && <p className="helper" role="alert">{error}</p>}
-      </form>
-    </>
+        ))}
+        <button className="choice" type="button" aria-pressed={customSelected} aria-expanded={customSelected}
+          onClick={() => toggle(CUSTOM_ANSWER)}>
+          <span className="check" aria-hidden="true">✓</span>
+          <div>Свой вариант</div>
+        </button>
+      </div>}
+      {(!question.options.length || customSelected) && <label className="field">
+        <span>Ваш ответ</span>
+        <input value={note} onChange={(event) => setNote(event.target.value)}
+          placeholder="Ответьте своими словами" maxLength={1000} />
+      </label>}
+      <div className="actions">
+        <button className="button primary" type="submit" disabled={!answer || !connected}>Отправить ответ</button>
+      </div>
+      {!connected && <p className="helper" role="status">Восстанавливаем соединение…</p>}
+      {error && <p className="helper" role="alert">{error}</p>}
+    </form>
   );
 }
 

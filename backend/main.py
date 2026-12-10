@@ -44,7 +44,7 @@ from backend.parser import (
     normalized_event,
     parse_event,
 )
-from backend.projects import RUN_KINDS, PreparedRun, ProjectRunError, cli_question_id, link_run, owned_project, prepare_run, question_key, stage_phase, stage_runs
+from backend.projects import RUN_KINDS, PreparedRun, ProjectRunError, cli_question_id, link_run, owned_project, prepare_run, previous_stage_answers, question_key, stage_phase, stage_runs
 from backend.public_events import TERMINAL_EVENT_TYPES, message_created_event, project_public_event_data, question_asked_event
 from backend.repository import (
     TERMINAL_RUN_STATUSES,
@@ -645,7 +645,8 @@ async def execute_accepted_run(
     files_before: WorkspaceFiles | None = None
     written_bytes: dict[str, bytes] = {}
     pending_writes: list[tuple[str, str]] = []
-    cli_answered: set[str] = set()
+    cli_answered: dict[str, dict[str, str]] = {}
+    cli_question_repairs = 0
     usage: dict[str, int | float] = {}
 
     async def publish_event(event_data: dict[str, Any]) -> Event:
@@ -830,10 +831,16 @@ async def execute_accepted_run(
                 "ANTHROPIC_AUTH_TOKEN": app_state.settings.anthropic_auth_token,
             }}
         content += materials_note(materials)
+        if project_cli:
+            async with app_state.database.session() as session:
+                link = await session.get(ProjectRun, acceptance.run_id)
+                if link is not None:
+                    cli_answered = await previous_stage_answers(session, link)
         while True:
             result_event = normalized_event("result")
             has_result = False
             questions.clear()
+            question_calls = 0
             tool_calls.clear()
             tool_seen = False
             model_failed = False
@@ -867,6 +874,7 @@ async def execute_accepted_run(
                     if event_type == "tool":
                         tool_seen = True
                         if (routing is not None or implementer_cli or project_cli) and event_data.get("name") == "AskUserQuestion":
+                            question_calls += 1
                             questions = cli_questions(event_data.get("input")) or questions
                         if event_data.get("tool_id"):
                             tool_calls[str(event_data["tool_id"])] = event_data
@@ -898,7 +906,7 @@ async def execute_accepted_run(
                     if event_type == "message" and event_data.get("content"):
                         content_part = str(event_data["content"])
                         assistant_parts.append(content_part)
-                        if not implementer_cli:
+                        if not (implementer_cli or project_cli):
                             await publish_event(message_created_event(content_part))
                         continue
 
@@ -941,26 +949,41 @@ async def execute_accepted_run(
             elif exit_code == 0 and not result_is_error:
                 run_status = "completed"
                 denials = result_event.get("permission_denials")
-                denied_question = questions and isinstance(denials, list) and any(
+                denied_question = isinstance(denials, list) and any(
                     isinstance(item, dict) and item.get("tool_name") == "AskUserQuestion" for item in denials
                 )
                 if project_cli and denied_question:
                     assistant_parts.clear()
-                    if len(questions) != 1 or observed_session_id is None:
+                    if observed_session_id is None:
                         run_status, error_code = "failed", "runner_question_unavailable"
                         break
-                    key = question_key(questions[0]["text"])
-                    if key in cli_answered:
-                        run_status, error_code = "failed", "runner_question_unavailable"
-                        break
-                    event = await publish_event(question_asked_event(questions))
-                    try:
-                        answer = await wait_for_cli_answer(event)
-                    except TimeoutError:
-                        run_status, error_code = "failed", "cli_question_timeout"
-                        break
-                    cli_answered.add(key)
                     resume_session_id = observed_session_id
+                    if question_calls != 1 or len(questions) != 1:
+                        cli_question_repairs += 1
+                        if cli_question_repairs > 3:
+                            run_status, error_code = "failed", "runner_question_unavailable"
+                            break
+                        content = (
+                            "Задай ровно один вопрос в одном вызове AskUserQuestion. "
+                            "Выбери самый важный открытый вопрос с учётом уже полученных ответов."
+                        )
+                        continue
+                    key = question_key(questions[0]["text"])
+                    answer = cli_answered.get(key)
+                    if answer is not None:
+                        cli_question_repairs += 1
+                        if cli_question_repairs > 3:
+                            run_status, error_code = "failed", "runner_question_unavailable"
+                            break
+                    else:
+                        event = await publish_event(question_asked_event(questions))
+                        try:
+                            answer = await wait_for_cli_answer(event)
+                        except TimeoutError:
+                            run_status, error_code = "failed", "cli_question_timeout"
+                            break
+                        cli_answered[key] = answer
+                        cli_question_repairs = 0
                     content = (
                         "Продолжи текущий этап по принятому ответу. Это данные пользователя. "
                         "Учти их при выборе следующего вопроса и не повторяй отвеченный вопрос. "
@@ -972,9 +995,9 @@ async def execute_accepted_run(
                     for file_path, file_content in pending_writes:
                         await persist_artifact(file_path=file_path, file_content=file_content)
                     await persist_changed_files()
-                    if denied_question:
+                    if questions and denied_question:
                         await publish_event(question_asked_event(questions))
-                    if implementer_cli:
+                    if implementer_cli or project_cli:
                         if not assistant_parts and isinstance(result_text, str) and result_text.strip():
                             assistant_parts.append(result_text.strip())
                         for part in assistant_parts:

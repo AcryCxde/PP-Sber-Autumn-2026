@@ -194,19 +194,43 @@ def test_catalog_verification_version_and_access(tmp_path):
         assert client.get(ROUTING).json()["reserve_model"] == "glm-5.2"
 
 
-def test_classic_project_cli_keeps_one_backend_run_until_all_questions_are_answered(tmp_path, monkeypatch):
+@pytest.mark.parametrize("separate_calls", [False, True])
+def test_classic_project_cli_keeps_one_backend_run_until_all_questions_are_answered(
+    tmp_path, monkeypatch, separate_calls,
+):
     app, _ = make_app(tmp_path)
     calls = []
+    first_question = "Какая площадка доступна?"
+    premature_question = "В какой день доступен офис?"
+    next_question = "Когда доступна студия?"
+
+    def ask(*texts, tool_id="ask"):
+        return {
+            "type": "tool_use", "id": tool_id, "name": "AskUserQuestion",
+            "input": {"questions": [
+                {"question": question, "options": [{"label": "Уточнить"}]} for question in texts
+            ]},
+        }
 
     async def start(prompt, workspace, session=None, *, execution_model, gateway_env, permission_mode):
         calls.append((prompt, session, execution_model))
-        if len(calls) == 3:
+        if len(calls) == 1:
+            tools = [ask(first_question, premature_question)]
+            if separate_calls:
+                tools = [ask(first_question, tool_id="first"), ask(premature_question, tool_id="second")]
+        elif len(calls) == 2:
+            assert "ровно один вопрос в одном вызове" in prompt
+            tools = [ask(first_question)]
+        elif len(calls) == 3:
+            assert "Студия" in prompt
+            tools = [ask("  КАКАЯ  площадка доступна?!  ")]
+        elif len(calls) == 4:
+            assert "Студия" in prompt
+            tools = [ask(next_question)]
+        else:
+            assert "Во вторник" in prompt
             return FakeProcess(claude_lines("# План пилота"))
-        question = "Какая площадка доступна?" if len(calls) == 1 else "Когда доступна студия?"
-        tool = {"type": "assistant", "message": {"content": [{
-            "type": "tool_use", "id": f"ask-{len(calls)}", "name": "AskUserQuestion",
-            "input": {"questions": [{"question": question, "options": [{"label": "Уточнить"}]}]},
-        }]}}
+        tool = {"type": "assistant", "message": {"content": tools}}
         return FakeProcess([claude_lines("")[0], json.dumps(tool), json.dumps({
             "type": "result", "is_error": False, "session_id": "session-1",
             "permission_denials": [{"tool_name": "AskUserQuestion"}],
@@ -236,7 +260,7 @@ def test_classic_project_cli_keeps_one_backend_run_until_all_questions_are_answe
 
         first = wait_for("waiting")
         assert first["technical_run_id"] == first["active_run_id"] == run_id
-        assert first["question"][0]["text"] == "Какая площадка доступна?"
+        assert [item["text"] for item in first["question"]] == [first_question]
         assert client.post(f"{path}/approve").status_code == 409
         first_reply = {"run_id": run_id, "question_id": first["question_id"], "answer": "Студия", "request_id": str(uuid4())}
         assert client.post(f"{path}/cli-answer", json=first_reply).status_code == 200
@@ -244,7 +268,8 @@ def test_classic_project_cli_keeps_one_backend_run_until_all_questions_are_answe
         second = wait_for("waiting")
         assert second["technical_run_id"] == second["active_run_id"] == run_id
         assert second["question_id"] != first["question_id"]
-        assert second["question"][0]["text"] == "Когда доступна студия?"
+        assert [item["text"] for item in second["question"]] == [next_question]
+        assert [item["text"] for item in second["chat"] if item["role"] == "facilitator"].count(first_question) == 1
         assert [item["text"] for item in second["chat"] if item["role"] == "user"].count("Студия") == 1
         assert client.post(f"{path}/cli-answer", json=first_reply).status_code == 200
         assert client.post(f"{path}/cli-answer", json={**first_reply, "request_id": str(uuid4())}).status_code == 409
@@ -273,9 +298,8 @@ def test_classic_project_cli_keeps_one_backend_run_until_all_questions_are_answe
         assert events == [(run_id, "run.started"), (run_id, "question.asked"),
                           (run_id, "question.asked"), (run_id, "run.completed")]
 
-    assert [model for _, _, model in calls] == [PRIMARY] * 3
-    assert [session for _, session, _ in calls] == [None, "session-1", "session-1"]
-    assert "Студия" in calls[1][0] and "Во вторник" in calls[2][0]
+    assert [model for _, _, model in calls] == [PRIMARY] * 5
+    assert [session for _, session, _ in calls] == [None, *["session-1"] * 4]
 
 
 def failing_run(*, wrote=False, failure="authentication"):

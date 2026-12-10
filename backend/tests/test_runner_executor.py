@@ -818,6 +818,34 @@ def test_facilitator_continues_one_runner_run_and_keeps_accepted_answers_after_f
             runner.halt.set()
 
 
+def test_runner_does_not_publish_a_batch_of_questions(tmp_path):
+    docker = FakeDocker()
+
+    def script(command, container):
+        questions = [{"text": text, "header": None, "multi_select": False, "allow_custom": True,
+                      "options": [{"label": "Уточнить", "description": None}]}
+                     for text in ("Какая площадка доступна?", "Когда она доступна?")]
+        return [("run.started", {}),
+                ("facilitator.question", {"question_id": "batch", "questions": questions})]
+
+    app = make_runner_app(tmp_path, docker)
+    with TestClient(app) as client:
+        sign_in(client)
+        project = client.post("/api/projects", json={"example": False}).json()
+        path = f"/api/projects/{project['id']}"
+        runner = FakeRunner(app.state.runner_transport, docker, script)
+        runner.start()
+        try:
+            events = run_project(client, project_command(project["id"], "facilitate", "Планируем пилот"))
+            assert events[-1]["type"] == "run.failed"
+            assert all(event["type"] != "question.asked" for event in events)
+            state = client.get(path).json()
+            assert state["phase"] == "failed" and state["question"] is None
+            assert client.post(f"{path}/approve").status_code == 409
+        finally:
+            runner.halt.set()
+
+
 def test_facilitator_text_question_cannot_start_an_answer_run(tmp_path):
     docker = FakeDocker()
 

@@ -87,7 +87,6 @@ export type Project = ProjectSummary & {
   question: AgentQuestion[] | null;
   question_id?: string | null;
   technical_run_id?: string | null;
-  pending_question_count?: number;
   facilitator_history?: { role: 'user' | 'facilitator'; text: string }[] | null;
   chat?: ProjectChatMessage[];
   transition_gate?: TransitionGate | null;

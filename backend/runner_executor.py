@@ -26,8 +26,8 @@ from backend.artifact_confirmations import reconcile_artifact_confirmations
 from backend.ai_access import AdmissionResult, AdmissionState
 from backend.harness_estimate import catch_up
 from backend.containers import ContainerError, ContainerManager
-from backend.models import Event, ProjectRun, Run
-from backend.projects import accepted_items, open_questions, question_key
+from backend.models import Event, ProjectRun
+from backend.projects import open_questions, previous_stage_answers, question_key
 from backend.materials import conversation_materials, materials_note
 from backend.public_events import PUBLIC_AGENT_ROLES, message_created_event, question_asked_event
 from backend.repository import (
@@ -188,20 +188,15 @@ async def run_via_runner(
             link = await session.get(ProjectRun, run_id)
             accepted_answer = link.confirmed_answer if link else None
             previous_answers: dict[str, str] = {}
+            classic_project = link is not None and link.product_run_id is None
             agent_led = False
-            if link and link.product_run_id is None:
-                rows = (await session.execute(
-                    select(ProjectRun, Run).join(Run, Run.id == ProjectRun.run_id)
-                    .where(ProjectRun.project_id == link.project_id, ProjectRun.run_id != run_id)
-                    .order_by(ProjectRun.created_at)
-                )).all()
-                agent_led = link.kind == "facilitate" or any(prior.kind == "facilitate" for prior, _ in rows)
-                if agent_led:
-                    previous_answers = {
-                        question_key(item["question"]): item["answer"]
-                        for prior, run in rows if prior.stage == link.stage
-                        for item in accepted_items(prior, run)
-                    }
+            if classic_project:
+                agent_led = await session.scalar(select(ProjectRun.run_id).where(
+                    ProjectRun.project_id == link.project_id, ProjectRun.kind == "facilitate",
+                ).limit(1)) is not None
+                previous_answers = {
+                    key: item["answer"] for key, item in (await previous_stage_answers(session, link)).items()
+                }
         if accepted_answer is not None and accepted_answer.get("source") == "checklist":
             raise RunnerRunError("runner_question_unavailable")
         if accepted_answer is not None and (
@@ -277,7 +272,7 @@ async def run_via_runner(
                             question_key(item["question"]): item["answer"] for item in accepted_answer["items"]
                         })
                 elif kind == "facilitator.question":
-                    if agent_led:
+                    if classic_project:
                         questions = payload["questions"]
                         if len(questions) != 1:
                             raise RunnerRunError("runner_question_unavailable")

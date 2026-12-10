@@ -223,8 +223,18 @@ def accepted_items(link: ProjectRun, run: Run) -> list[dict[str, str]]:
     return []
 
 
+async def previous_stage_answers(session: AsyncSession, link: ProjectRun) -> dict[str, dict[str, str]]:
+    rows = (await session.execute(
+        select(ProjectRun, Run).join(Run, Run.id == ProjectRun.run_id)
+        .where(ProjectRun.project_id == link.project_id, ProjectRun.stage == link.stage,
+               ProjectRun.run_id != link.run_id)
+        .order_by(ProjectRun.created_at, ProjectRun.run_id)
+    )).all()
+    return {question_key(item["question"]): item for prior, run in rows for item in accepted_items(prior, run)}
+
+
 def question_key(text: str) -> str:
-    return " ".join(text.strip().rstrip("?").casefold().split())
+    return " ".join(text.strip().rstrip("?.! ").casefold().split())
 
 
 def open_questions(content: str) -> list[str]:
@@ -309,7 +319,7 @@ def stage_phase(project: Project, runs: list[StageRun]) -> tuple[str, StageRun |
         return ("waiting" if last.cli_question_id else "working"), last
     if last.run.status == "completed":
         if last.question is not None:
-            if last.checklist_question or last.link.transport_run_id is None:
+            if last.checklist_question or len(last.question) != 1 or last.link.transport_run_id is None:
                 return "failed", last
             return "waiting", last
         return ("review" if last.content else "failed"), last
@@ -394,7 +404,6 @@ def project_detail(project: Project, runs: list[StageRun]) -> dict[str, Any]:
         "technical_run_id": (
             last.run.id if (last.link.confirmed_answer or {}).get("cliSameRun") else last.link.transport_run_id
         ) if last else None,
-        "pending_question_count": len(last.queued_questions) if phase == "waiting" and last and last.checklist_question else 0,
         "facilitator_history": facilitator_history,
         "chat": stage_chat(runs, last),
         "transition_gate": gate,
