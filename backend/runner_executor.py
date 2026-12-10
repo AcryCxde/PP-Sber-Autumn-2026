@@ -27,7 +27,7 @@ from backend.harness_estimate import catch_up
 from backend.containers import ContainerError, ContainerManager
 from backend.models import Event, ProjectRun
 from backend.materials import conversation_materials, materials_note
-from backend.public_events import message_created_event, question_asked_event
+from backend.public_events import PUBLIC_AGENT_ROLES, message_created_event, question_asked_event
 from backend.repository import (
     RunAcceptance,
     stage_runner_artifact,
@@ -186,9 +186,14 @@ async def run_via_runner(
             accepted_answer = await session.scalar(select(ProjectRun.confirmed_answer).where(
                 ProjectRun.run_id == run_id,
             ))
+        checklist_answer = accepted_answer is not None and accepted_answer.get("source") == "checklist"
+        if checklist_answer and active is not None and active["status"] == "waiting_for_input":
+            raise RunnerRunError("runner_question_unavailable")
+        if checklist_answer:
+            accepted_answer = None  # Предыдущий ход завершён: ответы входят в текст нового хода.
         if accepted_answer is not None and (
             active is None or active["status"] != "waiting_for_input" or not active["question"]
-            or accepted_answer["transportRunId"] != active["run_id"]
+            or accepted_answer["transportRunId"] not in (None, active["run_id"])
         ):
             raise RunnerRunError("runner_question_unavailable")
         if active is not None and active["status"] == "waiting_for_input" and active["question"]:
@@ -231,7 +236,14 @@ async def run_via_runner(
                 kind, payload = event["type"], event["payload"]
                 if kind == "message.created" and payload["text"].strip():
                     parts.append(payload["text"].strip())
-                    await publish(message_created_event(payload["text"].strip()))
+                    role = payload.get("role_id")
+                    await publish(message_created_event(payload["text"].strip(), role=role if role in PUBLIC_AGENT_ROLES else "claude"))
+                elif kind in {"role.started", "role.completed"} and payload.get("role_id") in PUBLIC_AGENT_ROLES:
+                    await publish({
+                        "type": "agent.progress",
+                        "role": payload["role_id"],
+                        "state": "working" if kind == "role.started" else "finished",
+                    })
                 elif kind == "artifact.created":
                     await save_artifact(payload)
                 elif kind == "usage.reported":

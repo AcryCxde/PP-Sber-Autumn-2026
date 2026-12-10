@@ -49,6 +49,14 @@ export type AgentQuestion = {
   multi_select: boolean;
   options: { label: string; description: string | null }[];
 };
+export type ProjectChatMessage = {
+  id: string;
+  stage: number;
+  role: string;
+  text?: string;
+  state?: 'working' | 'finished';
+};
+export type TransitionGate = { run_id: string; question: string; answered: boolean };
 export type ProjectSummary = {
   id: string;
   name: string;
@@ -77,6 +85,10 @@ export type Project = ProjectSummary & {
   files: { id: string; name: string; size_bytes: number }[];
   active_run_id: string | null;
   question: AgentQuestion[] | null;
+  pending_question_count?: number;
+  facilitator_history?: { role: 'user' | 'facilitator'; text: string }[] | null;
+  chat?: ProjectChatMessage[];
+  transition_gate?: TransitionGate | null;
   error_code: string | null;
   cost_usd: number;
   duration_ms: number;
@@ -146,7 +158,10 @@ export const api = {
   },
   removeFile: (id: string, fileId: string) =>
     request<Project>(`/api/projects/${id}/files/${fileId}`, { method: 'DELETE' }),
-  approve: (id: string) => request<Project>(`/api/projects/${id}/approve`, { method: 'POST' }),
+  saveTransitionAnswer: (id: string, runId: string, answer: string) =>
+    request<Project>(`/api/projects/${id}/transition-answer`, { method: 'POST', ...json({ run_id: runId, answer }) }),
+  approve: (id: string, runId?: string) =>
+    request<Project>(`/api/projects/${id}/approve`, { method: 'POST', ...(runId && json({ run_id: runId })) }),
   finish: (id: string) => request<Project>(`/api/projects/${id}/finish`, { method: 'POST' }),
   reopen: (id: string) => request<Project>(`/api/projects/${id}/reopen`, { method: 'POST' }),
 };

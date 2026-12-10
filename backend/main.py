@@ -38,13 +38,13 @@ from backend.db import Database
 from backend.artifact_files import save_agent_file
 from backend.materials import MATERIALS_DIR, conversation_materials, materials_note, write_workspace_materials
 from backend.model_routing import ModelRouting, provider_failure
-from backend.models import Event, Message, Run, User
+from backend.models import Event, Message, ProjectRun, Run, User
 from backend.parser import (
     NormalizedEvent,
     normalized_event,
     parse_event,
 )
-from backend.projects import ProjectRunError, link_run, owned_project, prepare_run
+from backend.projects import RUN_KINDS, PreparedRun, ProjectRunError, link_run, owned_project, prepare_run
 from backend.public_events import TERMINAL_EVENT_TYPES, message_created_event, project_public_event_data, question_asked_event
 from backend.repository import (
     TERMINAL_RUN_STATUSES,
@@ -310,13 +310,18 @@ async def handle_run_create(
     content: str,
     context_mode: str,
     owner_id: str,
-    project_link: tuple[str, int, str] | None = None,
+    project_link: tuple[str, str, PreparedRun] | None = None,
 ) -> None:
-    """project_link: (project_id, stage, kind) — запуск относится к этапу проекта."""
     app_state = websocket.app.state
     socket_ref = weakref.ref(websocket)
     try:
         async with app_state.database.session() as session:
+            async def accept_project_run(run_id: str) -> None:
+                assert project_link is not None
+                project_id, kind, prepared = project_link
+                await link_run(session, project_id, run_id, prepared.stage, kind,
+                               prepared.display_text, prepared.confirmed_answer)
+
             acceptance = await accept_run(
                 session,
                 conversation_id=conversation_id,
@@ -324,10 +329,9 @@ async def handle_run_create(
                 content=content,
                 requested_context_mode=context_mode,
                 owner_id=owner_id,
+                on_accept=accept_project_run if project_link is not None else None,
             )
-            if project_link is not None:
-                await link_run(session, project_link[0], acceptance.run_id, *project_link[1:])
-    except RunAcceptanceError as error:
+    except (RunAcceptanceError, ProjectRunError) as error:
         await send_command_error(
             websocket,
             code=error.code,
@@ -1325,11 +1329,14 @@ async def dispatch_project_run(
     client_request_id = command.get("client_request_id")
     kind = command.get("kind")
     text = command.get("text")
+    answers = command.get("answers")
     if (
         not valid_uuid(project_id)
         or not valid_uuid(client_request_id)
-        or kind not in {"stage", "revision", "answer"}
+        or kind not in RUN_KINDS
         or (text is not None and (not isinstance(text, str) or len(text) > 3000))
+        or (answers is not None and (text is not None or kind != "answer" or not isinstance(answers, list) or not 1 <= len(answers) <= 4
+                                    or any(not isinstance(value, str) or len(value) > 3000 for value in answers)))
     ):
         await send_command_error(
             websocket,
@@ -1360,7 +1367,7 @@ async def dispatch_project_run(
                     conversation_id=project.conversation_id)
                 return
             try:
-                prepared = await prepare_run(session, project, kind=kind, text=text)
+                prepared = await prepare_run(session, project, kind=kind, text=text, answers=answers)
             except ProjectRunError as error:
                 await send_command_error(
                     websocket,
@@ -1374,7 +1381,16 @@ async def dispatch_project_run(
             existing = await session.scalar(
                 select(Run).where(Run.client_request_id == client_request_id)
             )
-            if existing is None or not await owns_conversation(session, existing.conversation_id, owner_id):
+            link = await session.get(ProjectRun, existing.id) if existing else None
+            confirmed_items = (link.confirmed_answer or {}).get("items") if link else None
+            same_answers = (answers is not None and confirmed_items is not None
+                            and [value.strip() for value in answers] == [item["answer"] for item in confirmed_items])
+            if (
+                existing is None or link is None or link.project_id != project_id or link.kind != kind
+                or not await owns_conversation(session, existing.conversation_id, owner_id)
+                or (kind in {"facilitate", "answer"} and link.display_text is not None
+                    and not same_answers and link.display_text != (text or "").strip())
+            ):
                 await send_command_error(
                     websocket,
                     code="idempotency_conflict",
@@ -1406,7 +1422,7 @@ async def dispatch_project_run(
                 content=prepared.content,
                 context_mode=prepared.context_mode,
                 owner_id=owner_id,
-                project_link=(project_id, prepared.stage, kind),
+                project_link=(project_id, kind, prepared),
             ),
         )
     if not started:

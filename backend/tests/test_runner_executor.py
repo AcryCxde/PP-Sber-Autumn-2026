@@ -727,6 +727,7 @@ def test_agent_question_pauses_project_until_answer(tmp_path):
                                      "client_request_id": str(uuid4()), "kind": "stage"})
                 receive_until_terminal(websocket)
                 waiting = client.get(f"/api/projects/{project['id']}").json()
+                assert client.post(f"/api/projects/{project['id']}/approve").status_code == 409
                 websocket.send_json({"type": "project.run", "project_id": project["id"],
                                      "client_request_id": str(uuid4()), "kind": "answer",
                                      "text": "Небольшая проверка"})

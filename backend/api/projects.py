@@ -17,6 +17,7 @@ from backend.projects import (
     owned_project,
     project_detail,
     project_summary,
+    save_transition_answer,
     scenarios_catalog,
     stage_runs,
 )
@@ -32,6 +33,14 @@ Feedback = Literal["", "yes", "partly", "no"]
 
 class ProjectCreate(BaseModel):
     example: bool = False
+
+
+class ProjectApproval(BaseModel):
+    run_id: str = Field(max_length=36)
+
+
+class TransitionAnswer(ProjectApproval):
+    answer: str = Field(max_length=3000)
 
 
 class ProjectUpdate(BaseModel):
@@ -190,10 +199,24 @@ async def delete_file(
 
 
 @router.post("/projects/{project_id}/approve")
-async def approve_result(project_id: str, session: SessionDependency, user: CurrentUser) -> dict[str, Any]:
+async def approve_result(
+    project_id: str, session: SessionDependency, user: CurrentUser, body: ProjectApproval | None = None,
+) -> dict[str, Any]:
     project = await require_project(session, project_id, user)
     try:
-        await approve(session, project)
+        await approve(session, project, run_id=body.run_id if body else None)
+    except ProjectRunError as error:
+        raise conflict(error) from None
+    return await detail(session, await require_project(session, project_id, user))
+
+
+@router.post("/projects/{project_id}/transition-answer")
+async def post_transition_answer(
+    project_id: str, body: TransitionAnswer, session: SessionDependency, user: CurrentUser,
+) -> dict[str, Any]:
+    project = await require_project(session, project_id, user)
+    try:
+        await save_transition_answer(session, project, run_id=body.run_id, answer=body.answer)
     except ProjectRunError as error:
         raise conflict(error) from None
     return await detail(session, await require_project(session, project_id, user))

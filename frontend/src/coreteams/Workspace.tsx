@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
   api,
   downloadMarkdown,
@@ -7,19 +7,103 @@ import {
   latestVersion,
   scenarioOf,
   type Project,
+  type ProjectChatMessage,
   type ProjectPatch,
   type ResultVersion,
   type Role,
+  type TransitionGate,
 } from './api';
 import { errorText } from './actions';
 import { PHASE_LABELS, useShell } from './context';
 import { navigate } from './router';
 import { useSocket } from './socket';
-import { Assistant, Icon, PhaseTag, ResultPaper, Tag } from './ui';
+import { Assistant, Icon, Markdown, PhaseTag, ResultPaper, Tag, Thinking } from './ui';
 import { Upload } from './Upload';
 import { sequenceDecision } from '../events';
 
 const TOUR_KEY = 'coreteams.tour-seen';
+const AGENT_LABELS = new Map([
+  ['architect', 'Архитектор проверяет варианты'],
+  ['cto', 'Технический руководитель оценивает решение'],
+  ['dev', 'Разработчик проверяет реализуемость'],
+  ['facilitator', 'Фасилитатор уточняет задачу'],
+  ['keeper', 'Хранитель сверяет контекст'],
+  ['test', 'Тестировщик проверяет решение'],
+]);
+const CHAT_ROLES = new Map([
+  ['user', 'Вы'], ['facilitator', 'Фасилитатор'], ['architect', 'Архитектор'],
+  ['cto', 'Технический руководитель'], ['dev', 'Разработчик'], ['keeper', 'Хранитель контекста'], ['test', 'Тестировщик'],
+]);
+
+function ChatBubble({ role, children }: { role: string; children: ReactNode }) {
+  const author = CHAT_ROLES.get(role) ?? 'Фасилитатор';
+  return (
+    <article className={`project-message ${role === 'user' ? 'project-message-self' : ''}`}>
+      <div className="project-message-avatar" aria-hidden="true">{author[0]}</div>
+      <div className="project-message-bubble">
+        <span className="project-message-author">{author}</span>
+        {children}
+      </div>
+    </article>
+  );
+}
+
+function ChatEntry({ message }: { message: ProjectChatMessage }) {
+  return (
+    <ChatBubble role={message.role}>
+      {message.state ? <p className="project-message-status">{message.state === 'working'
+        ? AGENT_LABELS.get(message.role) ?? 'Начинаю проверку'
+        : 'Проверка завершена. Фасилитатор собирает результат.'}</p>
+        : message.role === 'user' ? <p className="project-message-text">{message.text}</p>
+          : <Markdown source={(message.text ?? '').replace(/\nВопрос перед следующим этапом: [^\n]+\s*$/u, '')} />}
+    </ChatBubble>
+  );
+}
+
+function TransitionQuestion({ gate, onSave, onApprove, onRevise }: {
+  gate: TransitionGate; onSave: (answer: string) => Promise<string | null>;
+  onApprove: () => Promise<string | null>; onRevise: () => void;
+}) {
+  const [answer, setAnswer] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!answer.trim() || submitting) return;
+    setSubmitting(true);
+    setError(null);
+    try { setError(await onSave(answer.trim())); }
+    finally { setSubmitting(false); }
+  };
+  const proceed = async () => {
+    if (!gate.answered || submitting) return;
+    setSubmitting(true);
+    setError(null);
+    try { setError(await onApprove()); }
+    finally { setSubmitting(false); }
+  };
+  return (
+    <ChatBubble role="facilitator">
+      <form className="transition-question" onSubmit={(event) => void submit(event)}>
+        {gate.answered ? <p role="status">Ответ сохранён. Теперь можно согласовать результат.</p> : <>
+          <label htmlFor="transition-answer">{gate.question}</label>
+          <p id="transition-answer-help" className="helper">Ответ сохранится в чате текущего этапа.</p>
+          <textarea id="transition-answer" aria-describedby="transition-answer-help" rows={2} maxLength={3000} required disabled={submitting}
+            value={answer} onChange={(event) => setAnswer(event.target.value)} placeholder="Ваш ответ команде" />
+        </>}
+        <div className="actions">
+          {!gate.answered && <button className="button primary" type="submit" disabled={submitting || !answer.trim()}>
+            {submitting ? 'Сохраняем ответ…' : 'Отправить ответ'}
+          </button>}
+          <button className={`button${gate.answered ? ' primary' : ''}`} type="button" disabled={submitting || !gate.answered}
+            onClick={() => void proceed()}>Согласовать и перейти <Icon name="arrow" /></button>
+          <button className="button" type="button" disabled={submitting} onClick={onRevise}>Нужно изменить</button>
+        </div>
+        {error && <p className="helper" role="alert">{error}</p>}
+      </form>
+    </ChatBubble>
+  );
+}
 
 const ERROR_TEXT: Record<string, string> = {
   claude_session_unavailable: 'Контекст Claude недоступен. Повторный запуск начнёт этап заново с полным заданием.',
@@ -50,6 +134,7 @@ export function TeamCards({ team }: { team: Role[] }) {
 function StatusPanel({ project }: { project: Project }) {
   const { catalog } = useShell();
   const scenario = scenarioOf(catalog, project.scenario);
+  const facilitating = project.stage === 0 && Boolean(project.facilitator_history);
   const done = project.results.flatMap((versions, stage) =>
     versions.map((item) => `${scenario.stages[stage].title}: версия ${item.version}${item.accepted ? ' одобрена' : ' готова'}.`),
   );
@@ -65,7 +150,7 @@ function StatusPanel({ project }: { project: Project }) {
             : ['ready', 'done'].includes(project.phase) ? 'Все три этапа завершены.'
               : `Ориентир: ${scenario.stages[project.stage].time} на этап.`}
       </p>
-      <section className="status-section">
+      {!facilitating && <section className="status-section">
         <p className="side-label">Кто помогает</p>
         <div className="role-list">
           {project.team.map((role) => (
@@ -75,7 +160,7 @@ function StatusPanel({ project }: { project: Project }) {
             </div>
           ))}
         </div>
-      </section>
+      </section>}
       <section className="status-section">
         <p className="side-label">Стоимость проекта</p>
         <p className="eta">{formatCost(project)}</p>
@@ -114,33 +199,48 @@ function Materials({ project, onProject, onSave }: {
   );
 }
 
-function Waiting({ project, onAnswer }: { project: Project; onAnswer: (text: string) => void }) {
-  const questions = project.question ?? [];
-  const [picked, setPicked] = useState<Record<number, string[]>>({});
-  const [note, setNote] = useState('');
-  const answer = [
-    ...questions.map((question, index) => {
-      const chosen = picked[index] ?? [];
-      return chosen.length ? (questions.length > 1 ? `${question.text} — ${chosen.join(', ')}` : chosen.join(', ')) : '';
-    }),
-    note.trim(),
-  ].filter(Boolean).join('. ');
+const CUSTOM_ANSWER = Symbol('custom answer');
 
-  const toggle = (index: number, label: string, multi: boolean) => {
+function Waiting({ project, onAnswer, connected, error }: {
+  project: Project; onAnswer: (answers: string[]) => void; connected: boolean; error: string | null;
+}) {
+  const questions = project.question ?? [];
+  const [picked, setPicked] = useState<Record<number, (string | typeof CUSTOM_ANSWER)[]>>({});
+  const [notes, setNotes] = useState<Record<number, string>>({});
+  const answers = questions.map((question, index) => {
+    const choices = picked[index] ?? [];
+    const custom = notes[index]?.trim() ?? '';
+    if (!question.options.length) return custom;
+    if (choices.includes(CUSTOM_ANSWER) && !custom) return '';
+    return choices.map((choice) => choice === CUSTOM_ANSWER ? custom : choice).join(', ');
+  });
+  const answered = answers.filter(Boolean).length;
+  const complete = answers.length > 0 && answered === answers.length;
+
+  const toggle = (index: number, label: string | typeof CUSTOM_ANSWER, multi: boolean) => {
     const current = picked[index] ?? [];
-    const next = current.includes(label) ? current.filter((x) => x !== label) : multi ? [...current, label] : [label];
+    const next: (string | typeof CUSTOM_ANSWER)[] = current.includes(label)
+      ? current.filter((choice) => choice !== label)
+      : multi ? [...current, label] : [label];
     setPicked({ ...picked, [index]: next });
   };
 
   return (
     <>
-      <Assistant>Команда дошла до развилки. Прежде чем продолжить, уточню ваш выбор.</Assistant>
-      <section className="phase-callout">
+      <form className="phase-callout" onSubmit={(event) => {
+        event.preventDefault();
+        if (complete && connected) onAnswer(answers);
+      }}>
         <span className="tag amber">Нужен ваш ответ · работа на паузе</span>
-        {questions.map((question, index) => (
-          <div key={question.text}>
+        <p className="helper">Ответьте на каждый вопрос. Если готовые варианты не подходят, выберите «Свой вариант».</p>
+        {(project.pending_question_count ?? 0) > questions.length && (
+          <p className="helper">В этой группе {questions.length} из {project.pending_question_count} открытых вопросов.</p>
+        )}
+        {questions.map((question, index) => {
+          const customSelected = (picked[index] ?? []).includes(CUSTOM_ANSWER);
+          return <div key={question.text}>
             <h3>{question.header ? `${question.header}: ` : ''}{question.text}</h3>
-            <div className="choices" role="group" aria-label="Решение для продолжения">
+            {question.options.length > 0 && <div className="choices" role="group" aria-label={`Варианты ответа на вопрос ${index + 1}`}>
               {question.options.map((option) => (
                 <button
                   key={option.label}
@@ -153,18 +253,27 @@ function Waiting({ project, onAnswer }: { project: Project; onAnswer: (text: str
                   <div>{option.label}{option.description && <small>{option.description}</small>}</div>
                 </button>
               ))}
-            </div>
-          </div>
-        ))}
-        <label className="field">
-          <span>{questions.length ? 'Добавить уточнение' : 'Ваш ответ'}</span>
-          <input value={note} onChange={(event) => setNote(event.target.value)} placeholder="Что важно учесть при выборе?" maxLength={1000} />
-        </label>
+              <button className="choice" type="button" aria-pressed={customSelected} aria-expanded={customSelected}
+                onClick={() => toggle(index, CUSTOM_ANSWER, question.multi_select)}>
+                <span className="check" aria-hidden="true">✓</span>
+                <div>Свой вариант</div>
+              </button>
+            </div>}
+            {(!question.options.length || customSelected) && <label className="field">
+              <span>{questions.length === 1 ? 'Ваш ответ' : `Ваш ответ на вопрос ${index + 1}`}</span>
+              <input value={notes[index] ?? ''} onChange={(event) => setNotes({ ...notes, [index]: event.target.value })}
+                placeholder="Ответьте своими словами" maxLength={1000} />
+            </label>}
+          </div>;
+        })}
         <div className="actions">
-          <button className="button primary" type="button" disabled={!answer} onClick={() => onAnswer(answer)}>Ответить и продолжить</button>
+          <button className="button primary" type="submit" disabled={!complete || !connected} aria-describedby="answer-progress">
+            {questions.length === 1 ? 'Отправить ответ' : 'Отправить ответы'}
+          </button>
         </div>
-        <p className="helper">Пока вы решаете, команда не работает и ничего не тратит.</p>
-      </section>
+        <p id="answer-progress" className="helper" role="status">{connected ? `Отвечено ${answered} из ${questions.length}` : 'Восстанавливаем соединение…'}</p>
+        {error && <p className="helper" role="alert">{error}</p>}
+      </form>
     </>
   );
 }
@@ -203,8 +312,10 @@ export function Workspace({ project, setProject, update, reload }: {
   const scenario = scenarioOf(catalog, project.scenario);
   const [viewedStage, setViewedStage] = useState<number | null>(null);
   const [revising, setRevising] = useState(false);
-  const [sending, setSending] = useState(false);
-  const [liveLog, setLiveLog] = useState<{ run: string | null; items: string[] }>({ run: null, items: [] });
+  const [pending, setPending] = useState<{ id: string; kind: 'stage' | 'revision' | 'answer'; text?: string; answers?: string[] } | null>(null);
+  const [answerError, setAnswerError] = useState<string | null>(null);
+  const [liveLog, setLiveLog] = useState<{ run: string | null; items: ProjectChatMessage[] }>({ run: null, items: [] });
+  const [progress, setProgress] = useState<{ run: string; label: string } | null>(null);
   const [message, setMessage] = useState('');
   const [tourSeen, setTourSeen] = useState(() => {
     try {
@@ -216,6 +327,8 @@ export function Workspace({ project, setProject, update, reload }: {
   const phase = project.phase;
   const activeRun = project.active_run_id;
   const live = liveLog.run === activeRun ? liveLog.items : [];
+  const sending = pending !== null;
+  const waitingLabel = progress && progress.run === activeRun ? progress.label : 'Фасилитатор разбирает задачу';
 
   // Ход текущего запуска: подписка на события run и перечитывание проекта по завершении.
   useEffect(() => {
@@ -238,11 +351,22 @@ export function Workspace({ project, setProject, update, reload }: {
         return;
       }
       lastSeq = decision.nextSeq;
+      const messageId = `${activeRun}:${event.seq}`;
+      let entry: ProjectChatMessage | undefined;
       if (event.type === 'message.created' && event.content) {
-        const text = String(event.content);
-        setLiveLog((previous) =>
-          previous.run === activeRun ? { run: activeRun, items: [...previous.items, text] } : { run: activeRun, items: [text] },
-        );
+        entry = { id: messageId, stage: project.stage, role: event.agentRole ?? 'facilitator', text: event.content };
+      }
+      if (event.type === 'agent.progress' && event.agentRole) {
+        const label = event.agentState === 'finished' ? 'Фасилитатор собирает результат' : AGENT_LABELS.get(event.agentRole);
+        if (label) setProgress({ run: activeRun, label });
+        entry = { id: messageId, stage: project.stage, role: event.agentRole, state: event.agentState };
+      }
+      const message = entry;
+      if (message) {
+        setLiveLog((previous) => {
+          const items = previous.run === activeRun ? previous.items : [];
+          return items.some((item) => item.id === message.id) ? previous : { run: activeRun, items: [...items, message] };
+        });
       }
       if (event.type === 'run.completed' || event.type === 'run.failed' || event.type === 'run.outcome_unknown') {
         void reload();
@@ -253,32 +377,33 @@ export function Workspace({ project, setProject, update, reload }: {
       unsubscribe();
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [activeRun, socket, reload]);
+  }, [activeRun, project.stage, socket, reload]);
 
-  const sendRun = useCallback(
-    (kind: 'stage' | 'revision' | 'answer', text?: string) => {
-      const clientRequestId = crypto.randomUUID();
-      const unsubscribe = socket.subscribe((event) => {
-        if (event.client_request_id !== clientRequestId) return;
+  useEffect(() => {
+    if (!pending || socket.status !== 'connected') return;
+    const unsubscribe = socket.subscribe((event) => {
+      if (event.client_request_id !== pending.id) return;
+      if (event.type === 'run.accepted') {
         unsubscribe();
-        setSending(false);
-        if (event.type === 'run.accepted') {
-          setRevising(false);
-          setViewedStage(null);
-          void reload();
-        } else if (event.type === 'command.error') {
-          toast(event.message ?? 'Запуск не начат');
-        }
-      });
-      if (!socket.send({ type: 'project.run', project_id: project.id, client_request_id: clientRequestId, kind, text })) {
+        setRevising(false);
+        setViewedStage(null);
+        void reload().then(() => setPending(null));
+      } else if (event.type === 'command.error') {
         unsubscribe();
-        toast('Нет соединения с сервером. Попробуйте через несколько секунд.');
-        return;
+        setPending(null);
+        if (pending.kind === 'answer') setAnswerError(event.message ?? 'Не удалось отправить ответы. Попробуйте ещё раз.');
+        else toast(event.message ?? 'Запуск не начат');
       }
-      setSending(true);
-    },
-    [project.id, reload, socket, toast],
-  );
+    });
+    socket.send({ type: 'project.run', project_id: project.id, client_request_id: pending.id, kind: pending.kind, text: pending.text, answers: pending.answers });
+    return unsubscribe;
+  }, [pending, project.id, reload, socket, toast]);
+
+  const sendRun = (kind: 'stage' | 'revision' | 'answer', text?: string, answers?: string[]) => {
+    if (kind === 'answer') setAnswerError(null);
+    const request = { id: crypto.randomUUID(), kind, text, answers };
+    setPending((current) => current ?? request);
+  };
 
   const call = async (action: () => Promise<Project>, fallback: string) => {
     try {
@@ -292,12 +417,30 @@ export function Workspace({ project, setProject, update, reload }: {
     }
   };
 
-  const approve = async () => {
-    const next = await call(() => api.approve(project.id), 'Не удалось одобрить результат');
-    if (!next) return;
+  const saveTransitionAnswer = async (runId: string, answer: string): Promise<string | null> => {
+    try {
+      setProject(await api.saveTransitionAnswer(project.id, runId, answer));
+      return null;
+    } catch (error) {
+      return errorText(error, 'Не удалось отправить ответ. Попробуйте ещё раз.');
+    }
+  };
+
+  const approve = async (): Promise<string | null> => {
+    const gate = project.transition_gate;
+    let next: Project;
+    try {
+      next = await api.approve(project.id, gate?.run_id);
+    } catch (error) {
+      const message = errorText(error, 'Не удалось одобрить результат');
+      if (!gate && message) toast(message);
+      return message;
+    }
+    setProject(next);
     setViewedStage(null);
     // Как в v9: одобрение сразу запускает следующий этап.
     if (next.phase === 'idle') sendRun('stage');
+    return null;
   };
 
   const download = (stages: number[]) => {
@@ -334,6 +477,23 @@ export function Workspace({ project, setProject, update, reload }: {
 
   const finished = phase === 'ready' || phase === 'done';
   const stage = viewedStage ?? project.stage;
+  const reviewStage = (viewedStage !== null || phase === 'review') && latestVersion(project, stage) ? stage : null;
+  const reviewingCurrent = reviewStage === project.stage && phase === 'review';
+  const transitionGate = reviewingCurrent ? project.transition_gate : null;
+  const chat = [...(project.chat ?? []).filter((item) => item.stage === stage), ...live.filter((item) => item.stage === stage)];
+  const resultDockRef = useRef<HTMLDivElement>(null);
+  const hasResultDock = reviewStage !== null;
+
+  useEffect(() => {
+    const dock = resultDockRef.current;
+    const space = dock?.parentElement;
+    if (!dock || !space) return;
+    const reserveSpace = () => space.style.setProperty('--result-dock-height', `${dock.offsetHeight}px`);
+    reserveSpace();
+    const observer = new ResizeObserver(reserveSpace);
+    observer.observe(dock);
+    return () => observer.disconnect();
+  }, [hasResultDock]);
   const stageInfo = scenario.stages[stage];
 
   const review = (index: number) => {
@@ -343,8 +503,10 @@ export function Workspace({ project, setProject, update, reload }: {
     const active = index === project.stage && phase === 'review';
     return (
       <>
-        <Assistant>{active ? 'Вариант готов. Посмотрите, подходит ли предложенная логика. Можно принять результат или описать, что изменить.' : 'Это сохранённая версия результата. Она остаётся доступной вместе с проектом.'}</Assistant>
-        <ResultPaper version={doc.version} accepted={doc.accepted} content={doc.content} />
+        <ChatBubble role="facilitator">
+          <p>{active ? 'Вариант готов к согласованию.' : 'Сохранённая версия результата.'}</p>
+          <ResultPaper version={doc.version} accepted={doc.accepted} content={doc.content} />
+        </ChatBubble>
         {versions.length > 1 && (
           <details className="spacer-top">
             <summary>Предыдущие версии · {versions.length - 1}</summary>
@@ -353,22 +515,6 @@ export function Workspace({ project, setProject, update, reload }: {
             ))}
           </details>
         )}
-        {active && !revising && (
-          <section className="review-actions">
-            <h3>Подходит ли вам этот результат?</h3>
-            <p>{index < 2 ? 'Если всё верно, одобрите его. После этого команда начнёт следующий этап.' : 'Примите результат, чтобы завершить проект или продолжить его развитие.'}</p>
-            <div className="actions">
-              <button className="button primary" type="button" disabled={sending} onClick={() => void approve()}>{scenario.stages[index].next} <Icon name="arrow" /></button>
-              <button className="button" type="button" onClick={() => setRevising(true)}>Нужно изменить</button>
-            </div>
-          </section>
-        )}
-        {(active || (finished && index === 2)) && revising && (
-          <RevisionForm onSubmit={(text) => sendRun('revision', text)} onCancel={() => setRevising(false)} />
-        )}
-        <div className="actions">
-          <button className="button" type="button" onClick={() => download([index])}><Icon name="download" /> Скачать этот результат</button>
-        </div>
       </>
     );
   };
@@ -392,15 +538,26 @@ export function Workspace({ project, setProject, update, reload }: {
           if (await call(() => api.finish(project.id), 'Не удалось завершить проект')) navigate({ page: 'profile' });
         }}
         onReopen={async () => {
-          if (await call(() => api.reopen(project.id), 'Не удалось открыть проект')) {
-            setViewedStage(2);
-            setRevising(true);
+          const reopened = await call(() => api.reopen(project.id), 'Не удалось открыть проект');
+          if (reopened) {
+            setViewedStage(reopened.phase === 'waiting' ? null : 2);
+            setRevising(reopened.phase !== 'waiting');
           }
         }}
       />
     );
   } else if (phase === 'waiting') {
-    body = <Waiting project={project} onAnswer={(text) => sendRun('answer', text)} />;
+    body = (
+      <>
+        {sending && <Thinking label={socket.status === 'connected' ? 'Передаём ваш ответ фасилитатору' : 'Восстанавливаем соединение'} />}
+        <div hidden={sending}>
+          <ChatBubble role="facilitator">
+            <Waiting key={project.runs_count} project={project} connected={socket.status === 'connected'} error={answerError}
+              onAnswer={(answers) => sendRun('answer', undefined, answers)} />
+          </ChatBubble>
+        </div>
+      </>
+    );
   } else if (phase === 'review') {
     body = review(project.stage);
   } else if (phase === 'failed' || phase === 'idle') {
@@ -420,24 +577,7 @@ export function Workspace({ project, setProject, update, reload }: {
       </>
     );
   } else {
-    body = (
-      <>
-        <Assistant>Команда работает по согласованному плану: {project.team.map((role) => role.name.toLowerCase()).join(' → ')}. Я передаю контекст между ролями и верну вам единый результат.</Assistant>
-        <ul className="work-steps">
-          <li className="done"><span className="state-icon">✓</span><div>Уточняем общее направление<small>{project.stage === 0 ? 'Фасилитатор передал цель, контекст и границы' : 'Фасилитатор передал одобренный результат предыдущего этапа'}</small></div></li>
-          {project.team.map((role, index) => (
-            <li key={role.name} className="active"><span className="state-icon">◉</span><div>{role.name}<small>{role.result}{index ? ' · с учётом выводов предыдущей роли' : ' · на основе контекста проекта'}</small></div></li>
-          ))}
-        </ul>
-        {live.length > 0 && (
-          <details className="spacer-top" open>
-            <summary>Ход работы · сообщений: {live.length}</summary>
-            {live.slice(-3).map((text, index) => <p key={index} className="helper">{text.length > 400 ? `${text.slice(0, 400)}…` : text}</p>)}
-          </details>
-        )}
-        <p className="quiet-note">Можно заниматься своими делами. Если понадобится решение, вопрос появится здесь. Работа продолжится, даже если закрыть страницу.</p>
-      </>
-    );
+    body = <ChatBubble role="facilitator"><Thinking label={socket.status === 'connected' ? waitingLabel : 'Восстанавливаем соединение'} /></ChatBubble>;
   }
 
   return (
@@ -508,23 +648,52 @@ export function Workspace({ project, setProject, update, reload }: {
             <div className="status-heading"><PhaseTag phase={phase} /></div>
             <p className="eta">{formatCost(project)}</p>
           </div>
-          <div id="work-content">{body}</div>
+          <div className="project-chat" aria-label="Чат проекта">
+            <div role="log" aria-label="Сообщения команды">
+              {chat.map((item) => <ChatEntry key={item.id} message={item} />)}
+            </div>
+            <div id="work-content">{body}</div>
+          </div>
           {project.notes.length > 0 && (
             <div className="conversation-history">
               {project.notes.slice(-4).map((note, index) => (
-                <div key={index} className="conversation-entry"><small>Вы</small>{note}</div>
+                <ChatBubble key={index} role="user"><p className="project-message-text">{note}</p></ChatBubble>
               ))}
             </div>
           )}
-          <form className="composer" onSubmit={(event) => void sendNote(event)}>
-            <label htmlFor="message">Есть уточнение к задаче?</label>
-            <div className="composer-row">
-              <textarea id="message" rows={1} placeholder="Напишите, что команде важно учесть…" maxLength={3000} required value={message} onChange={(event) => setMessage(event.target.value)} />
-              <button className="button" type="submit" aria-label="Передать уточнение помощнику"><Icon name="arrow" /></button>
+          <div className={hasResultDock ? 'result-dock-space' : undefined}>
+            <div className={hasResultDock ? 'result-dock' : undefined} ref={hasResultDock ? resultDockRef : undefined}>
+              {reviewStage !== null && (
+                <section className="result-dock-actions" aria-label="Действия с результатом">
+                  {reviewingCurrent && !revising && (
+                    transitionGate ? <TransitionQuestion key={transitionGate.run_id} gate={transitionGate}
+                      onSave={(answer) => saveTransitionAnswer(transitionGate.run_id, answer)}
+                      onApprove={approve} onRevise={() => setRevising(true)} /> : <section className="review-actions">
+                      <h3>Подходит ли вам этот результат?</h3>
+                      <p>{reviewStage < 2 ? 'Если всё верно, одобрите его. После этого команда начнёт следующий этап.' : 'Примите результат, чтобы завершить проект или продолжить его развитие.'}</p>
+                      <div className="actions">
+                        <button className="button primary" type="button" disabled={sending} onClick={() => void approve()}>{scenario.stages[reviewStage].next} <Icon name="arrow" /></button>
+                        <button className="button" type="button" onClick={() => setRevising(true)}>Нужно изменить</button>
+                      </div>
+                    </section>
+                  )}
+                  {(reviewingCurrent || (finished && reviewStage === 2)) && revising && (
+                    <RevisionForm onSubmit={(text) => sendRun('revision', text)} onCancel={() => setRevising(false)} />
+                  )}
+                  <button className="button result-download" type="button" onClick={() => download([reviewStage])}><Icon name="download" /> Скачать этот результат</button>
+                </section>
+              )}
+              {phase !== 'waiting' && (!transitionGate || revising) && <form className="composer" onSubmit={(event) => void sendNote(event)}>
+                <label htmlFor="message">Заметка к задаче</label>
+                <div className="composer-row">
+                  <textarea id="message" rows={1} placeholder="Напишите, что команде важно учесть…" maxLength={3000} required value={message} onChange={(event) => setMessage(event.target.value)} />
+                  <button className="button" type="submit" aria-label="Сохранить заметку"><Icon name="arrow" /></button>
+                </div>
+                <p className="helper">Уточнение войдёт в задание следующего этапа или доработки. Одобренные версии не меняются.</p>
+                <button className="text-button" type="button" onClick={openMaterials}>+ Добавить файл или контекст</button>
+              </form>}
             </div>
-            <p className="helper">Уточнение войдёт в задание следующего этапа или доработки. Одобренные версии не меняются.</p>
-            <button className="text-button" type="button" onClick={openMaterials}>+ Добавить файл или контекст</button>
-          </form>
+          </div>
         </section>
         <aside className="status-panel"><StatusPanel project={project} /></aside>
       </div>

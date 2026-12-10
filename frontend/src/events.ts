@@ -36,6 +36,8 @@ export type EventData = {
   client_request_id?: string;
   context_mode?: string;
   content?: string;
+  agentRole?: string;
+  agentState?: 'working' | 'finished';
   event_id?: string;
   optimistic?: boolean;
   idempotent_replay?: boolean;
@@ -143,7 +145,15 @@ function decodeSequenced(record: Record<string, unknown>): EventData | null {
   }
   if (type === 'message.created') {
     const content = stringField(record, 'content');
-    return content === undefined ? { ...base, type: 'ignored' } : { ...base, content };
+    const role = stringField(record, 'role');
+    return content === undefined ? { ...base, type: 'ignored' } : { ...base, content, ...(role && { agentRole: role }) };
+  }
+  if (type === 'agent.progress') {
+    const agentRole = stringField(record, 'role');
+    const agentState = record.state;
+    return agentRole && (agentState === 'working' || agentState === 'finished')
+      ? { ...base, agentRole, agentState }
+      : { ...base, type: 'ignored' };
   }
   if (type === 'artifact.saved') {
     const path = stringField(record, 'path');
