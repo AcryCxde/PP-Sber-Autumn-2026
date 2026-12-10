@@ -18,6 +18,7 @@ from backend.models import Artifact, ArtifactConfirmation, Conversation, RunnerC
 from backend.tests.databases import database_url
 from backend.tests.auth_helpers import sign_in
 from backend.tests.fake_docker import FakeDocker, unpack
+from backend.tests.test_projects_api import project_command, run_project
 
 
 ANTHROPIC_TOKEN = "test-anthropic-token-0123456789"
@@ -722,16 +723,13 @@ def test_agent_question_pauses_project_until_answer(tmp_path):
         runner = FakeRunner(app.state.runner_transport, docker, script)
         runner.start()
         try:
-            with client.websocket_connect("/ws") as websocket:
-                websocket.send_json({"type": "project.run", "project_id": project["id"],
-                                     "client_request_id": str(uuid4()), "kind": "stage"})
-                receive_until_terminal(websocket)
-                waiting = client.get(f"/api/projects/{project['id']}").json()
-                assert client.post(f"/api/projects/{project['id']}/approve").status_code == 409
-                websocket.send_json({"type": "project.run", "project_id": project["id"],
-                                     "client_request_id": str(uuid4()), "kind": "answer",
-                                     "text": "Небольшая проверка"})
-                receive_until_terminal(websocket)
+            assert run_project(client, project_command(project["id"]))[-1]["type"] == "run.completed"
+            waiting = client.get(f"/api/projects/{project['id']}").json()
+            assert client.post(f"/api/projects/{project['id']}/approve").status_code == 409
+            answer = {**project_command(project["id"], "answer", "Небольшая проверка"),
+                      "question_id": waiting["question_id"]}
+            terminal = run_project(client, answer)[-1]
+            assert terminal["type"] == "run.completed", terminal
         finally:
             runner.halt.set()
         state = client.get(f"/api/projects/{project['id']}").json()
@@ -743,6 +741,106 @@ def test_agent_question_pauses_project_until_answer(tmp_path):
     assert runner.received[-1]["answers"] == {"С какого подхода начнём?": "Небольшая проверка"}
     assert state["phase"] == "review"
     assert [item["content"] for item in state["results"][0]] == ["# Карта задачи\nс проверкой"]
+
+
+def test_facilitator_continues_one_runner_run_and_keeps_accepted_answers_after_failure(tmp_path):
+    docker = FakeDocker()
+    first_text = "У кого есть доступ к площадке?"
+    second_text = "В какой день доступна площадка?"
+
+    def ask(fork, text):
+        return "facilitator.question", {"question_id": fork, "questions": [{
+            "text": text, "header": None, "multi_select": False, "allow_custom": True,
+            "options": [{"label": "Уточнить", "description": None}],
+        }]}
+
+    def script(command, container):
+        if command["kind"] == "message":
+            if "У координатора" in command["text"]:
+                return [("run.started", {}),
+                        ("message.created", {"role_id": None, "text": "# Восстановленный план"}),
+                        ("run.completed", {})]
+            return [("run.started", {}), ask("access", first_text)]
+        fork = command["fork_id"]
+        accepted = ("user.answer.accepted", {"question_id": fork, "answers": command["answers"]})
+        if fork == "access":
+            return [accepted, ask("repeat", first_text)]
+        if fork == "repeat":
+            return [accepted, ask("day", second_text)]
+        return [accepted, ("run.failed", {"code": "result_error", "retryable": True})]
+
+    app = make_runner_app(tmp_path, docker)
+    with TestClient(app) as client:
+        sign_in(client)
+        project = client.post("/api/projects", json={"example": False}).json()
+        path = f"/api/projects/{project['id']}"
+        runner = FakeRunner(app.state.runner_transport, docker, script)
+        runner.start()
+        try:
+            events = run_project(client, project_command(project["id"], "facilitate", "Планируем пилот"))
+            first = client.get(path).json()
+            assert first["technical_run_id"] == events[0]["run_id"]
+            assert [item["text"] for item in first["question"]] == [first_text]
+            assert client.post(f"{path}/approve").status_code == 409
+
+            answer = {**project_command(project["id"], "answer", "У координатора"),
+                      "question_id": first["question_id"]}
+            assert run_project(client, answer)[-1]["type"] == "run.completed"
+            second = client.get(path).json()
+            assert second["technical_run_id"] == first["technical_run_id"]
+            assert second["question_id"] != first["question_id"]
+            assert [item["text"] for item in second["question"]] == [second_text]
+            assert [entry["text"] for entry in second["chat"] if entry["role"] == "facilitator"].count(first_text) == 1
+            assert client.post(f"{path}/approve").status_code == 409
+
+            stale = {**answer, "client_request_id": str(uuid4())}
+            assert run_project(client, stale)[-1]["code"] == "stale_question"
+            assert run_project(client, {**answer, "question_id": second["question_id"]})[-1]["code"] == "idempotency_conflict"
+            with client.websocket_connect("/ws") as websocket:
+                websocket.send_json(answer)
+                replay = websocket.receive_json()
+            assert replay["type"] == "run.accepted" and replay["idempotent_replay"] is True
+
+            answer = {**project_command(project["id"], "answer", "Во вторник"),
+                      "question_id": second["question_id"]}
+            assert run_project(client, answer)[-1]["type"] == "run.failed"
+            failed = client.get(path).json()
+            assert failed["technical_run_id"] == first["technical_run_id"]
+            assert failed["stage"] == 0 and failed["phase"] == "failed"
+            assert [entry["text"] for entry in failed["chat"] if entry["role"] == "user"].count("Во вторник") == 1
+            assert [command["kind"] for command in runner.received] == ["message", "fork_answer", "fork_answer", "fork_answer"]
+            assert runner.received[2]["answers"] == {first_text: "У координатора"}
+
+            assert run_project(client, project_command(project["id"]))[-1]["type"] == "run.completed"
+            assert second_text + " — Во вторник" in runner.received[-1]["text"]
+            assert client.get(path).json()["phase"] == "review"
+        finally:
+            runner.halt.set()
+
+
+def test_facilitator_text_question_cannot_start_an_answer_run(tmp_path):
+    docker = FakeDocker()
+
+    def script(command, container):
+        return [("run.started", {}),
+                ("message.created", {"role_id": None, "text": "Открытый вопрос: Какой формат?"}),
+                ("run.completed", {})]
+
+    app = make_runner_app(tmp_path, docker)
+    with TestClient(app) as client:
+        sign_in(client)
+        project = client.post("/api/projects", json={"example": False}).json()
+        runner = FakeRunner(app.state.runner_transport, docker, script)
+        runner.start()
+        try:
+            assert run_project(client, project_command(project["id"], "facilitate", "Подготовить отчёт"))[-1]["type"] == "run.failed"
+            state = client.get(f"/api/projects/{project['id']}").json()
+            assert state["phase"] == "failed" and state["question"] is None
+            assert state["error_code"] == "runner_question_unavailable"
+            assert run_project(client, project_command(project["id"], "answer", "Markdown"))[-1]["code"] == "project_state_conflict"
+            assert [command["kind"] for command in runner.received] == ["message"]
+        finally:
+            runner.halt.set()
 
 
 def test_deleting_project_removes_its_runner_container_and_volumes(tmp_path):

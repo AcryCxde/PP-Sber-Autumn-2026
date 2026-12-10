@@ -38,6 +38,7 @@ SAFE_FAILURE_CODES = {
     "hash",
     "size",
     "transport_conflict",
+    "runner_question_unavailable",
     "backend_task_cancelled",
     "claude_cli_failed",
     "claude_request_failed",

@@ -44,7 +44,7 @@ from backend.parser import (
     normalized_event,
     parse_event,
 )
-from backend.projects import RUN_KINDS, PreparedRun, ProjectRunError, link_run, owned_project, prepare_run
+from backend.projects import RUN_KINDS, PreparedRun, ProjectRunError, link_run, owned_project, prepare_run, stage_phase, stage_runs
 from backend.public_events import TERMINAL_EVENT_TYPES, message_created_event, project_public_event_data, question_asked_event
 from backend.repository import (
     TERMINAL_RUN_STATUSES,
@@ -319,6 +319,11 @@ async def handle_run_create(
             async def accept_project_run(run_id: str) -> None:
                 assert project_link is not None
                 project_id, kind, prepared = project_link
+                if kind == "answer":
+                    project = await owned_project(session, project_id, owner_id)
+                    phase, last = stage_phase(project, await stage_runs(session, project)) if project else (None, None)
+                    if phase != "waiting" or last is None or last.run.id != prepared.confirmed_answer["questionId"]:
+                        raise ProjectRunError("stale_question", "Вопрос изменился. Обновите проект и ответьте на текущий вопрос.")
                 await link_run(session, project_id, run_id, prepared.stage, kind,
                                prepared.display_text, prepared.confirmed_answer)
 
@@ -1330,10 +1335,12 @@ async def dispatch_project_run(
     kind = command.get("kind")
     text = command.get("text")
     answers = command.get("answers")
+    question_id = command.get("question_id")
     if (
         not valid_uuid(project_id)
         or not valid_uuid(client_request_id)
         or kind not in RUN_KINDS
+        or (question_id is not None and (kind != "answer" or not valid_uuid(question_id)))
         or (text is not None and (not isinstance(text, str) or len(text) > 3000))
         or (answers is not None and (text is not None or kind != "answer" or not isinstance(answers, list) or not 1 <= len(answers) <= 4
                                     or any(not isinstance(value, str) or len(value) > 3000 for value in answers)))
@@ -1367,7 +1374,7 @@ async def dispatch_project_run(
                     conversation_id=project.conversation_id)
                 return
             try:
-                prepared = await prepare_run(session, project, kind=kind, text=text, answers=answers)
+                prepared = await prepare_run(session, project, kind=kind, text=text, answers=answers, question_id=question_id)
             except ProjectRunError as error:
                 await send_command_error(
                     websocket,
@@ -1388,6 +1395,7 @@ async def dispatch_project_run(
             if (
                 existing is None or link is None or link.project_id != project_id or link.kind != kind
                 or not await owns_conversation(session, existing.conversation_id, owner_id)
+                or (kind == "answer" and (link.confirmed_answer or {}).get("questionId") != question_id)
                 or (kind in {"facilitate", "answer"} and link.display_text is not None
                     and not same_answers and link.display_text != (text or "").strip())
             ):

@@ -172,11 +172,11 @@ async def stage_runs(session: AsyncSession, project: Project) -> list[StageRun]:
         if agent_led:
             queue = pending.setdefault(link.stage, {})
             resolved = answered.setdefault(link.stage, set())
-            if run.status == "completed":
-                for item in (link.confirmed_answer or {}).get("items", ()):
-                    key = question_key(item["question"])
-                    resolved.add(key)
-                    queue.pop(key, None)
+            for item in accepted_items(link, run):
+                key = question_key(item["question"])
+                resolved.add(key)
+                queue.pop(key, None)
+            if run.status == "completed" or run.error_code == "runner_question_unavailable":
                 if question is None:
                     for text in open_questions(content or ""):
                         key = question_key(text)
@@ -186,11 +186,18 @@ async def stage_runs(session: AsyncSession, project: Project) -> list[StageRun]:
                         checklist_question = True
                         question = [
                             {"text": text, "header": None, "multi_select": False, "options": []}
-                            for text in list(queue.values())[:4]
+                            for text in list(queue.values())[:1]
                         ]
             queued = tuple(queue.values())
         result.append(StageRun(link, run, content, question, tuple(activity.get(run.id, ())), queued, checklist_question))
     return result
+
+
+def accepted_items(link: ProjectRun, run: Run) -> list[dict[str, str]]:
+    evidence = link.confirmed_answer or {}
+    if evidence.get("accepted") or (run.status == "completed" and "accepted" not in evidence):
+        return evidence.get("items", [])
+    return []
 
 
 def question_key(text: str) -> str:
@@ -258,7 +265,7 @@ def stage_chat(runs: list[StageRun], active: StageRun | None) -> list[dict[str, 
                 if item.checklist_question or not item.question or all(question["text"] in item.content for question in item.question):
                     continue  # Документ и вопрос имеют отдельное представление.
             append(str(event["seq"]), **{key: value for key, value in event.items() if key != "seq"})
-        if item.question and item is not active:
+        if item.question and not item.checklist_question and item is not active:
             for index, question in enumerate(item.question):
                 append(f"question:{index}", role="facilitator", text=question["text"])
         decision = (item.link.confirmed_answer or {}).get("transition")
@@ -279,6 +286,8 @@ def stage_phase(project: Project, runs: list[StageRun]) -> tuple[str, StageRun |
         return "working", last
     if last.run.status == "completed":
         if last.question is not None:
+            if last.checklist_question:
+                return "failed", last
             return "waiting", last
         return ("review" if last.content else "failed"), last
     return "failed", last
@@ -318,7 +327,7 @@ def project_detail(project: Project, runs: list[StageRun]) -> dict[str, Any]:
                 continue
             if item.link.display_text:
                 facilitator_history.append({"role": "user", "text": item.link.display_text})
-            if item.question and not (item is last and phase == "waiting"):
+            if item.question and not item.checklist_question and not (item is last and phase == "waiting"):
                 facilitator_history.extend({"role": "facilitator", "text": question["text"]} for question in item.question)
     results = []
     for stage in range(3):
@@ -358,11 +367,15 @@ def project_detail(project: Project, runs: list[StageRun]) -> dict[str, Any]:
         ],
         "active_run_id": last.run.id if phase == "working" and last else None,
         "question": last.question if phase == "waiting" and last else None,
+        "question_id": last.run.id if phase == "waiting" and last else None,
+        "technical_run_id": last.link.transport_run_id if last else None,
         "pending_question_count": len(last.queued_questions) if phase == "waiting" and last and last.checklist_question else 0,
         "facilitator_history": facilitator_history,
         "chat": stage_chat(runs, last),
         "transition_gate": gate,
-        "error_code": last.run.error_code if phase == "failed" and last else None,
+        "error_code": (
+            last.run.error_code or ("runner_question_unavailable" if last.checklist_question else None)
+        ) if phase == "failed" and last else None,
         "cost_usd": cost_usd,
         "duration_ms": duration_ms,
         "runs_count": len(runs),
@@ -381,6 +394,7 @@ async def prepare_run(
     kind: str,
     text: str | None,
     answers: list[str] | None = None,
+    question_id: str | None = None,
 ) -> PreparedRun:
     """Проверяет допустимость перехода и собирает текст запроса к Claude."""
     if kind not in RUN_KINDS:
@@ -398,19 +412,20 @@ async def prepare_run(
     if kind == "revision" and (phase != "review" or not text):
         raise ProjectRunError("project_state_conflict", "Доработка доступна только для готового результата.")
     confirmed_answer = None
-    checklist_answer = False
     if kind == "answer":
         if phase != "waiting" or last is None or not last.question:
             raise ProjectRunError("project_state_conflict", "Сейчас команда не ждёт ответа.")
+        if question_id != last.run.id:
+            raise ProjectRunError("stale_question", "Вопрос изменился. Обновите проект и ответьте на текущий вопрос.")
         values = [value.strip() for value in answers] if answers is not None else [text]
         if len(values) != len(last.question) or not all(values):
             raise ProjectRunError("incomplete_answers", "Ответьте на каждый вопрос команды.")
         items = [{"question": question["text"], "answer": value} for question, value in zip(last.question, values, strict=True)]
         text = values[0] if len(values) == 1 else "\n".join(f"{item['question']} — {item['answer']}" for item in items)
-        checklist_answer = last.checklist_question
-        confirmed_answer = {"transportRunId": last.link.transport_run_id, "items": items}
-        if checklist_answer:
-            confirmed_answer["source"] = "checklist"
+        confirmed_answer = {"questionId": question_id, "transportRunId": last.link.transport_run_id, "items": items}
+        if last.link.transport_run_id is not None:
+            confirmed_answer["accepted"] = False
+            confirmed_answer["transportQuestionId"] = (last.link.confirmed_answer or {}).get("askedTransportQuestionId")
     if phase == "draft" and not starting_dialogue and (not project.name.strip() or not project.problem.strip()):
         raise ProjectRunError("project_incomplete", "Укажите название и задачу проекта.")
 
@@ -422,15 +437,15 @@ async def prepare_run(
     retry_dialogue = kind == "stage" and project.stage == 0 and phase == "failed" and agent_led
     clarifications = [
         f"{item['question']} — {item['answer']}"
-        for entry in runs if entry.run.status == "completed"
-        for item in (entry.link.confirmed_answer or {}).get("items", ())
+        for entry in runs
+        for item in accepted_items(entry.link, entry.run)
     ] if agent_led else []
-    if checklist_answer:
-        clarifications.extend(f"{item['question']} — {item['answer']}" for item in items)
     if starting_dialogue or retry_dialogue:
         context = "\n".join([project.context, *clarifications]) if clarifications else project.context
         content = build_facilitator_prompt(text if starting_dialogue else project.problem, context)
-    elif kind == "answer" and not checklist_answer:
+        if last and last.queued_questions:
+            content += "\n\n## Открытые вопросы для AskUserQuestion\n" + "\n".join(last.queued_questions)
+    elif kind == "answer":
         # Runner сам передаёт следующее сообщение диалога ответом на открытый вопрос.
         content = text
     else:
@@ -464,14 +479,11 @@ async def prepare_run(
         )
         if clarifications:
             content += "\n\n## Подтверждённые ответы пользователя\n" + "\n".join(clarifications)
-        if last and last.queued_questions and (checklist_answer or kind == "stage"):
-            remaining = [question for question in last.queued_questions
-                         if not checklist_answer or question not in {item["question"] for item in items}]
-            if remaining:
-                content += "\n\n## Вопросы, которых ещё не касались\n" + "\n".join(remaining)
-                content += "\nЗадай эти вопросы пользователю с теми же формулировками. " + QUESTION_CHECKLIST_INSTRUCTION
+        if last and last.queued_questions and kind == "stage":
+            content += "\n\n## Вопросы, которых ещё не касались\n" + "\n".join(last.queued_questions)
+            content += "\nЗадай эти вопросы через AskUserQuestion. " + QUESTION_CHECKLIST_INSTRUCTION
     # Промпт этапа самодостаточен: если контекст Claude потерян, начинаем с явного сброса.
-    context_mode = "reset" if conversation.context_state == "unavailable" and (kind != "answer" or checklist_answer) else "resume"
+    context_mode = "reset" if conversation.context_state == "unavailable" and kind != "answer" else "resume"
     return PreparedRun(conversation.id, content, context_mode, project.stage,
                        text if starting_dialogue or kind in {"answer", "revision"} else None, confirmed_answer)
 

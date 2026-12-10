@@ -85,6 +85,8 @@ export type Project = ProjectSummary & {
   files: { id: string; name: string; size_bytes: number }[];
   active_run_id: string | null;
   question: AgentQuestion[] | null;
+  question_id?: string | null;
+  technical_run_id?: string | null;
   pending_question_count?: number;
   facilitator_history?: { role: 'user' | 'facilitator'; text: string }[] | null;
   chat?: ProjectChatMessage[];

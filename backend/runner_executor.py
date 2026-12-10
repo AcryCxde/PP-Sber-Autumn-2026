@@ -17,6 +17,7 @@ import logging
 import sqlite3
 from collections.abc import Awaitable, Callable
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import DBAPIError
@@ -25,7 +26,8 @@ from backend.artifact_confirmations import reconcile_artifact_confirmations
 from backend.ai_access import AdmissionResult, AdmissionState
 from backend.harness_estimate import catch_up
 from backend.containers import ContainerError, ContainerManager
-from backend.models import Event, ProjectRun
+from backend.models import Event, ProjectRun, Run
+from backend.projects import accepted_items, open_questions, question_key
 from backend.materials import conversation_materials, materials_note
 from backend.public_events import PUBLIC_AGENT_ROLES, message_created_event, question_asked_event
 from backend.repository import (
@@ -183,20 +185,34 @@ async def run_via_runner(
             await manager.replace_materials(project, materials.files)
         active = transport.active_run(project)
         async with database.session() as session:
-            accepted_answer = await session.scalar(select(ProjectRun.confirmed_answer).where(
-                ProjectRun.run_id == run_id,
-            ))
-        checklist_answer = accepted_answer is not None and accepted_answer.get("source") == "checklist"
-        if checklist_answer and active is not None and active["status"] == "waiting_for_input":
+            link = await session.get(ProjectRun, run_id)
+            accepted_answer = link.confirmed_answer if link else None
+            previous_answers: dict[str, str] = {}
+            agent_led = False
+            if link and link.product_run_id is None:
+                rows = (await session.execute(
+                    select(ProjectRun, Run).join(Run, Run.id == ProjectRun.run_id)
+                    .where(ProjectRun.project_id == link.project_id, ProjectRun.run_id != run_id)
+                    .order_by(ProjectRun.created_at)
+                )).all()
+                agent_led = link.kind == "facilitate" or any(prior.kind == "facilitate" for prior, _ in rows)
+                if agent_led:
+                    previous_answers = {
+                        question_key(item["question"]): item["answer"]
+                        for prior, run in rows if prior.stage == link.stage
+                        for item in accepted_items(prior, run)
+                    }
+        if accepted_answer is not None and accepted_answer.get("source") == "checklist":
             raise RunnerRunError("runner_question_unavailable")
-        if checklist_answer:
-            accepted_answer = None  # Предыдущий ход завершён: ответы входят в текст нового хода.
         if accepted_answer is not None and (
             active is None or active["status"] != "waiting_for_input" or not active["question"]
             or accepted_answer["transportRunId"] not in (None, active["run_id"])
+            or (accepted_answer.get("transportQuestionId") is not None
+                and accepted_answer["transportQuestionId"] != active["question"]["question_id"])
         ):
             raise RunnerRunError("runner_question_unavailable")
-        if active is not None and active["status"] == "waiting_for_input" and active["question"]:
+        if (active is not None and active["status"] == "waiting_for_input" and active["question"]
+                and (link is None or link.kind == "answer")):
             question = active["question"]
             answers = {item["text"]: content for item in question["questions"]}
             if accepted_answer is not None:
@@ -229,6 +245,7 @@ async def run_via_runner(
 
         manager.relaying.add(transport_run)
         done = False
+        repeated_questions = 0
         while not done:
             for event in transport.events(project, transport_run, after_seq):
                 after_seq = event["seq"]
@@ -248,7 +265,37 @@ async def run_via_runner(
                     await save_artifact(payload)
                 elif kind == "usage.reported":
                     usage = payload
+                elif kind == "user.answer.accepted" and accepted_answer is not None:
+                    if link and link.product_run_id is None and not accepted_answer.get("accepted"):
+                        accepted_answer = {**accepted_answer, "accepted": True}
+                        async with database.session() as session:
+                            await session.execute(update(ProjectRun).where(
+                                ProjectRun.run_id == run_id,
+                            ).values(confirmed_answer=accepted_answer))
+                            await session.commit()
+                        previous_answers.update({
+                            question_key(item["question"]): item["answer"] for item in accepted_answer["items"]
+                        })
                 elif kind == "facilitator.question":
+                    if agent_led:
+                        questions = payload["questions"]
+                        if len(questions) != 1:
+                            raise RunnerRunError("runner_question_unavailable")
+                        text_key = question_key(questions[0]["text"])
+                        if text_key in previous_answers:
+                            repeated_questions += 1
+                            if repeated_questions > 3:
+                                raise RunnerRunError("runner_question_unavailable")
+                            transport.answer(project, transport_run, str(uuid4()), payload["question_id"],
+                                             {questions[0]["text"]: previous_answers[text_key]})
+                            continue
+                        async with database.session() as session:
+                            await session.execute(update(ProjectRun).where(
+                                ProjectRun.run_id == run_id,
+                            ).values(confirmed_answer={
+                                **(accepted_answer or {}), "askedTransportQuestionId": payload["question_id"],
+                            }))
+                            await session.commit()
                     text = question_text(payload)
                     parts.append(text)
                     await publish(message_created_event(text))
@@ -256,6 +303,10 @@ async def run_via_runner(
                     await publish(question_asked_event(payload["questions"]))
                     run_status, keep_transport_run, done = "completed", True, True
                 elif kind == "run.completed":
+                    if agent_led and parts and any(
+                        question_key(text) not in previous_answers for text in open_questions(parts[-1])
+                    ):
+                        raise RunnerRunError("runner_question_unavailable")
                     run_status, done = "completed", True
                 elif kind == "run.failed":
                     run_status, error_code, done = "failed", f"runner_{payload['code']}", True

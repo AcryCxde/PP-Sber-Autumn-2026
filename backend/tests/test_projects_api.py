@@ -226,24 +226,16 @@ def test_facilitator_keeps_all_unanswered_questions_until_resolved(tmp_path, mon
         path = f"/api/projects/{project['id']}"
         run_project(client, project_command(project["id"], "facilitate", "Планируем пилот"))
         first = client.get(path).json()
-        assert first["phase"] == "waiting" and first["pending_question_count"] == 6
-        assert [question["text"] for question in first["question"]] == questions[:4]
-        assert not first["results"][0] and first["transition_gate"] is None
+        assert first["phase"] == "failed" and first["error_code"] == "runner_question_unavailable"
+        assert first["question"] is None and not first["results"][0]
+        assert first["transition_gate"] is None
         assert client.post(f"{path}/approve").status_code == 409
+        answer = run_project(client, {**project_command(project["id"], "answer"), "answers": ["А"]})
+        assert answer[-1]["code"] == "project_state_conflict"
+        assert len(prompts) == 1
 
-        run_project(client, {**project_command(project["id"], "answer"), "answers": ["Вариант А"] * 4})
-        second = client.get(path).json()
-        assert second["phase"] == "waiting" and second["pending_question_count"] == 2
-        assert [question["text"] for question in second["question"]] == questions[4:]
-        assert client.post(f"{path}/approve").status_code == 409
-
-        run_project(client, {**project_command(project["id"], "answer"), "answers": ["Вариант Б"] * 2})
-        final = client.get(path).json()
-        assert final["stage"] == 0 and final["phase"] == "review"
-        assert final["pending_question_count"] == 0 and final["transition_gate"] is not None
-        assert len(final["results"][0]) == 1 and "Подтверждённый план" in final["results"][0][0]["content"]
-
-    assert all(question in prompts[-1] for question in questions)
+        run_project(client, project_command(project["id"]))
+        assert all(question in prompts[-1] for question in questions)
 
 
 def test_invalid_transitions_are_rejected(tmp_path, claude) -> None:

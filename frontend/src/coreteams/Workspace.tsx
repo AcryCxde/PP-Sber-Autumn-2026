@@ -106,6 +106,7 @@ function TransitionQuestion({ gate, onSave, onApprove, onRevise }: {
 }
 
 const ERROR_TEXT: Record<string, string> = {
+  runner_question_unavailable: 'Команда не смогла открыть вопрос в текущем запуске. Повторите этап.',
   claude_session_unavailable: 'Контекст Claude недоступен. Повторный запуск начнёт этап заново с полным заданием.',
   gateway_busy: 'Сервер сейчас занят другими запусками.',
 };
@@ -312,7 +313,7 @@ export function Workspace({ project, setProject, update, reload }: {
   const scenario = scenarioOf(catalog, project.scenario);
   const [viewedStage, setViewedStage] = useState<number | null>(null);
   const [revising, setRevising] = useState(false);
-  const [pending, setPending] = useState<{ id: string; kind: 'stage' | 'revision' | 'answer'; text?: string; answers?: string[] } | null>(null);
+  const [pending, setPending] = useState<{ id: string; kind: 'stage' | 'revision' | 'answer'; text?: string; answers?: string[]; questionId?: string | null } | null>(null);
   const [answerError, setAnswerError] = useState<string | null>(null);
   const [liveLog, setLiveLog] = useState<{ run: string | null; items: ProjectChatMessage[] }>({ run: null, items: [] });
   const [progress, setProgress] = useState<{ run: string; label: string } | null>(null);
@@ -395,13 +396,13 @@ export function Workspace({ project, setProject, update, reload }: {
         else toast(event.message ?? 'Запуск не начат');
       }
     });
-    socket.send({ type: 'project.run', project_id: project.id, client_request_id: pending.id, kind: pending.kind, text: pending.text, answers: pending.answers });
+    socket.send({ type: 'project.run', project_id: project.id, client_request_id: pending.id, kind: pending.kind, text: pending.text, answers: pending.answers, question_id: pending.questionId });
     return unsubscribe;
   }, [pending, project.id, reload, socket, toast]);
 
   const sendRun = (kind: 'stage' | 'revision' | 'answer', text?: string, answers?: string[]) => {
     if (kind === 'answer') setAnswerError(null);
-    const request = { id: crypto.randomUUID(), kind, text, answers };
+    const request = { id: crypto.randomUUID(), kind, text, answers, questionId: kind === 'answer' ? project.question_id : undefined };
     setPending((current) => current ?? request);
   };
 
@@ -552,7 +553,7 @@ export function Workspace({ project, setProject, update, reload }: {
         {sending && <Thinking label={socket.status === 'connected' ? 'Передаём ваш ответ фасилитатору' : 'Восстанавливаем соединение'} />}
         <div hidden={sending}>
           <ChatBubble role="facilitator">
-            <Waiting key={project.runs_count} project={project} connected={socket.status === 'connected'} error={answerError}
+            <Waiting key={project.question_id ?? project.runs_count} project={project} connected={socket.status === 'connected'} error={answerError}
               onAnswer={(answers) => sendRun('answer', undefined, answers)} />
           </ChatBubble>
         </div>
