@@ -11,10 +11,11 @@ from sqlalchemy import select, update
 from backend import main, model_routing
 from backend.config import Settings
 from backend.model_routing import Check, GatewayModels, HEALTH_TTL, ModelRoutingError, provider_failure
-from backend.models import AiModelHealth, Run, User
+from backend.models import AiModelHealth, Event, ProjectRun, Run, User
 from backend.tests.auth_helpers import sign_in
 from backend.tests.test_history_api import FakeProcess, claude_lines, make_database, write_tool_events
 from backend.tests.test_product_api import plan, post, wait_run
+from backend.tests.test_projects_api import project_command
 
 ROUTING = "/api/admin/v1/model-routing"
 HEADERS = {"X-CoreTeams-Admin": "1"}
@@ -191,6 +192,114 @@ def test_catalog_verification_version_and_access(tmp_path):
         assert changing.status_code == 200
         assert configure(client, state, paused=True).status_code == 409
         assert client.get(ROUTING).json()["reserve_model"] == "glm-5.2"
+
+
+@pytest.mark.parametrize("separate_calls", [False, True])
+def test_classic_project_cli_keeps_one_backend_run_until_all_questions_are_answered(
+    tmp_path, monkeypatch, separate_calls,
+):
+    app, _ = make_app(tmp_path)
+    calls = []
+    first_question = "Какая площадка доступна?"
+    premature_question = "В какой день доступен офис?"
+    next_question = "Когда доступна студия?"
+
+    def ask(*texts, tool_id="ask"):
+        return {
+            "type": "tool_use", "id": tool_id, "name": "AskUserQuestion",
+            "input": {"questions": [
+                {"question": question, "options": [{"label": "Уточнить"}]} for question in texts
+            ]},
+        }
+
+    async def start(prompt, workspace, session=None, *, execution_model, gateway_env, permission_mode):
+        calls.append((prompt, session, execution_model))
+        if len(calls) == 1:
+            tools = [ask(first_question, premature_question)]
+            if separate_calls:
+                tools = [ask(first_question, tool_id="first"), ask(premature_question, tool_id="second")]
+        elif len(calls) == 2:
+            assert "ровно один вопрос в одном вызове" in prompt
+            tools = [ask(first_question)]
+        elif len(calls) == 3:
+            assert "Студия" in prompt
+            tools = [ask("  КАКАЯ  площадка доступна?!  ")]
+        elif len(calls) == 4:
+            assert "Студия" in prompt
+            tools = [ask(next_question)]
+        else:
+            assert "Во вторник" in prompt
+            return FakeProcess(claude_lines("# План пилота"))
+        tool = {"type": "assistant", "message": {"content": tools}}
+        return FakeProcess([claude_lines("")[0], json.dumps(tool), json.dumps({
+            "type": "result", "is_error": False, "session_id": "session-1",
+            "permission_denials": [{"tool_name": "AskUserQuestion"}],
+        })])
+
+    monkeypatch.setattr(main, "start_claude", start)
+    with TestClient(app) as client:
+        login_admin(client, app)
+        assert check(client)["active_model"] == PRIMARY
+        project_id = client.post("/api/projects", json={"example": False}).json()["id"]
+        path = f"/api/projects/{project_id}"
+
+        def wait_for(phase):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                state = client.get(path).json()
+                if state["phase"] == phase:
+                    return state
+                time.sleep(0.03)
+            pytest.fail(f"Expected {phase}, got {state['phase']}")
+
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json(project_command(project_id, "facilitate", "Планируем пилот"))
+            accepted = websocket.receive_json()
+            assert accepted["type"] == "run.accepted", accepted
+            run_id = accepted["run_id"]
+
+        first = wait_for("waiting")
+        assert first["technical_run_id"] == first["active_run_id"] == run_id
+        assert [item["text"] for item in first["question"]] == [first_question]
+        assert client.post(f"{path}/approve").status_code == 409
+        first_reply = {"run_id": run_id, "question_id": first["question_id"], "answer": "Студия", "request_id": str(uuid4())}
+        assert client.post(f"{path}/cli-answer", json=first_reply).status_code == 200
+
+        second = wait_for("waiting")
+        assert second["technical_run_id"] == second["active_run_id"] == run_id
+        assert second["question_id"] != first["question_id"]
+        assert [item["text"] for item in second["question"]] == [next_question]
+        assert [item["text"] for item in second["chat"] if item["role"] == "facilitator"].count(first_question) == 1
+        assert [item["text"] for item in second["chat"] if item["role"] == "user"].count("Студия") == 1
+        assert client.post(f"{path}/cli-answer", json=first_reply).status_code == 200
+        assert client.post(f"{path}/cli-answer", json={**first_reply, "request_id": str(uuid4())}).status_code == 409
+        assert client.post(f"{path}/cli-answer", json={**first_reply, "answer": "Офис"}).status_code == 409
+        assert client.post(f"{path}/approve").status_code == 409
+        second_reply = {"run_id": run_id, "question_id": second["question_id"], "answer": "Во вторник", "request_id": str(uuid4())}
+        assert client.post(f"{path}/cli-answer", json=second_reply).status_code == 200
+
+        final = wait_for("review")
+        assert final["technical_run_id"] == final["results"][0][0]["run_id"] == run_id
+        assert client.get(path).json()["technical_run_id"] == run_id
+        assert [item["text"] for item in final["chat"] if item["role"] == "user"].count("Во вторник") == 1
+
+        async def run_records():
+            async with app.state.database.session() as session:
+                rows = (await session.execute(select(Run.id, Run.status).join(
+                    ProjectRun, ProjectRun.run_id == Run.id,
+                ).where(ProjectRun.project_id == project_id))).all()
+                events = (await session.execute(select(Event.run_id, Event.type).where(
+                    Event.run_id == run_id, Event.type.in_({"run.started", "question.asked", "run.completed"}),
+                ).order_by(Event.seq))).all()
+                return rows, events
+
+        rows, events = client.portal.call(run_records)
+        assert rows == [(run_id, "completed")]
+        assert events == [(run_id, "run.started"), (run_id, "question.asked"),
+                          (run_id, "question.asked"), (run_id, "run.completed")]
+
+    assert [model for _, _, model in calls] == [PRIMARY] * 5
+    assert [session for _, session, _ in calls] == [None, *["session-1"] * 4]
 
 
 def failing_run(*, wrote=False, failure="authentication"):

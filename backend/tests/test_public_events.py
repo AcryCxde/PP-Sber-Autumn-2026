@@ -73,3 +73,11 @@ def test_new_internal_event_cannot_be_persisted() -> None:
                 "input": {"content": "secret"},
             }
         )
+
+
+def test_agent_progress_uses_only_known_roles_and_status() -> None:
+    event = {"type": "agent.progress", "role": "dev", "state": "working", "title": "Private prompt"}
+    assert validate_public_event_data(event) == {
+        "type": "agent.progress", "schema_version": 1, "role": "dev", "state": "working",
+    }
+    assert project_public_event_data({**event, "role": "/private/path"})["type"] == "legacy.redacted"

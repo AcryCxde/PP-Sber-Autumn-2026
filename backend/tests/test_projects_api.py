@@ -140,6 +140,104 @@ def test_full_journey_with_revision_and_approvals(tmp_path, claude) -> None:
     assert final["runs_count"] == 4
 
 
+def test_facilitator_starts_a_draft_from_one_message(tmp_path, claude) -> None:
+    app = make_app(tmp_path)
+    with TestClient(app) as client:
+        sign_in(client)
+        project = client.post("/api/projects", json={"example": False}).json()
+        project_id = project["id"]
+        empty = run_project(client, project_command(project_id, "facilitate", "   "))
+        assert empty[-1]["type"] == "command.error"
+        assert client.get(f"/api/projects/{project_id}").json()["status"] == "draft"
+
+        text = "Сравнить варианты запуска пилотного курса для новых дизайнеров."
+        command = project_command(project_id, "facilitate", text)
+        assert run_project(client, command)[-1]["type"] == "run.completed"
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json(command)
+            assert websocket.receive_json()["idempotent_replay"] is True
+        changed = run_project(client, {**command, "text": "Другая задача"})
+        assert changed[-1]["code"] == "idempotency_conflict"
+        duplicate = run_project(client, project_command(project_id, "facilitate", text))
+        assert duplicate[-1]["type"] == "command.error"
+        result = client.get(f"/api/projects/{project_id}").json()
+
+    assert result["phase"] == "review" and result["stage"] == 0
+    assert result["problem"] == text and result["name"] == text
+    assert result["facilitator_history"] == [{"role": "user", "text": text}]
+    assert result["runs_count"] == len(claude.prompts) == 1
+    assert all(phrase in claude.prompts[0] for phrase in (text, "AskUserQuestion", "subagent_type", "Core Team Framework"))
+
+
+def test_agent_question_gates_progress_and_answer_is_passed_to_next_stage(tmp_path, monkeypatch) -> None:
+    prompts = []
+
+    async def claude(prompt, workspace, resume_session_id=None, *, permission_mode=None):
+        prompts.append(prompt)
+        return FakeProcess(claude_lines("# Результат\nПроверим вариант.\nВопрос перед следующим этапом: Какой вариант проверить первым?"))
+
+    monkeypatch.setattr(main_module, "start_claude", claude)
+    with TestClient(make_app(tmp_path)) as client:
+        sign_in(client)
+        created = client.post("/api/projects", json={"example": False}).json()
+        path = f"/api/projects/{created['id']}"
+        assert run_project(client, project_command(created["id"], "facilitate", "Проверим варианты"))[-1]["type"] == "run.completed"
+        reviewed = client.get(path).json()
+        gate = reviewed["transition_gate"]
+        assert gate["question"] == "Какой вариант проверить первым?"
+        assert gate["answered"] is False
+        assert "Вопрос перед следующим этапом" not in reviewed["results"][0][0]["content"]
+        assert client.post(f"{path}/approve").status_code == 409
+        assert client.post(f"{path}/approve", json={"run_id": gate["run_id"], "answer": "  "}).status_code == 409
+        assert client.post(f"{path}/transition-answer", json={"run_id": str(uuid4()), "answer": "Первый"}).status_code == 409
+        assert client.post(f"{path}/transition-answer", json={"run_id": gate["run_id"], "answer": "  "}).status_code == 409
+        answer = "Сначала проверим бумажный журнал"
+        saved = client.post(f"{path}/transition-answer", json={"run_id": gate["run_id"], "answer": answer})
+        assert saved.status_code == 200 and saved.json()["stage"] == 0
+        assert saved.json()["phase"] == "review" and not saved.json()["results"][0][0]["accepted"]
+        assert saved.json()["transition_gate"]["answered"] is True
+        assert saved.json()["chat"][-1]["text"] == answer
+        assert client.get(path).json()["transition_gate"]["answered"] is True
+        approved = client.post(f"{path}/approve", json={"run_id": gate["run_id"]})
+        assert approved.status_code == 200 and approved.json()["stage"] == 1
+        assert approved.json()["chat"][-1]["text"] == answer
+        assert run_project(client, project_command(created["id"]))[-1]["type"] == "run.completed"
+        assert client.get(path).json()["transition_gate"] is not None
+        stale = client.post(f"{path}/approve", json={"run_id": gate["run_id"]})
+        assert stale.status_code == 409
+
+    assert answer in prompts[1] and gate["question"] in prompts[1]
+
+
+def test_facilitator_keeps_all_unanswered_questions_until_resolved(tmp_path, monkeypatch) -> None:
+    questions = [f"Что выберем для пункта {index}?" for index in range(1, 7)]
+    prompts = []
+
+    async def claude(prompt, workspace, resume_session_id=None, *, permission_mode=None):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return FakeProcess(claude_lines("\n".join(f"Открытый вопрос: {question}" for question in questions)))
+        return FakeProcess(claude_lines("# Результат\nПодтверждённый план"))
+
+    monkeypatch.setattr(main_module, "start_claude", claude)
+    with TestClient(make_app(tmp_path)) as client:
+        sign_in(client)
+        project = client.post("/api/projects", json={"example": False}).json()
+        path = f"/api/projects/{project['id']}"
+        run_project(client, project_command(project["id"], "facilitate", "Планируем пилот"))
+        first = client.get(path).json()
+        assert first["phase"] == "failed" and first["error_code"] == "runner_question_unavailable"
+        assert first["question"] is None and not first["results"][0]
+        assert first["transition_gate"] is None
+        assert client.post(f"{path}/approve").status_code == 409
+        answer = run_project(client, {**project_command(project["id"], "answer"), "answers": ["А"]})
+        assert answer[-1]["code"] == "project_state_conflict"
+        assert len(prompts) == 1
+
+        run_project(client, project_command(project["id"]))
+        assert all(question in prompts[-1] for question in questions)
+
+
 def test_invalid_transitions_are_rejected(tmp_path, claude) -> None:
     app = make_app(tmp_path)
 

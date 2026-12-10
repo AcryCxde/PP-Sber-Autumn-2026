@@ -45,6 +45,15 @@ describe('event decoding', () => {
     expect(JSON.stringify(event)).not.toContain('secret output');
   });
 
+  it('delivers a question event so the project can reload while the run is active', () => {
+    expect(decodeSocketMessage({
+      type: 'question.asked',
+      run_id: 'run-1',
+      seq: 3,
+      questions: [{ text: 'Which format?' }],
+    })).toMatchObject({ type: 'question.asked', run_id: 'run-1', seq: 3 });
+  });
+
   it('distinguishes duplicate, contiguous, and gapped sequences', () => {
     expect(sequenceDecision(2, 2).kind).toBe('duplicate');
     expect(sequenceDecision(2, 3)).toEqual({ kind: 'applied', nextSeq: 3 });

@@ -1,5 +1,5 @@
 import hashlib
-from collections.abc import Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -408,6 +408,7 @@ async def accept_run(
     content: str,
     requested_context_mode: str = "resume",
     owner_id: str | None = None,
+    on_accept: Callable[[str], Awaitable[None]] | None = None,
 ) -> RunAcceptance:
     """owner_id: владелец нового диалога; существующий диалог и повтор запроса должны быть его."""
     try:
@@ -420,6 +421,8 @@ async def accept_run(
             owner_id=owner_id,
         )
         if not acceptance.idempotent_replay:
+            if on_accept is not None:
+                await on_accept(acceptance.run_id)
             await session.commit()
         return acceptance
     except IntegrityError:

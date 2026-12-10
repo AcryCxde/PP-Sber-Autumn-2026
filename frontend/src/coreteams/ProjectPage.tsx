@@ -12,7 +12,7 @@ import { errorText, projectRoute } from './actions';
 import { MEDIA, useShell } from './context';
 import { navigate, type Route } from './router';
 import { useSocket } from './socket';
-import { Assistant, Flow, GuideCard, Icon, Tag } from './ui';
+import { Assistant, Flow, GuideCard, Icon, Tag, Thinking } from './ui';
 import { Upload } from './Upload';
 import { Workspace, TeamCards } from './Workspace';
 
@@ -114,8 +114,75 @@ export function ProjectPage({ route }: { route: ProjectRoute }) {
     case 'plan':
       return <PlanStep {...props} />;
     default:
-      return <Welcome {...props} />;
+      return project.example ? <Welcome {...props} /> : <FacilitatorStart key={project.id} {...props} />;
   }
+}
+
+function useProjectLaunch(projectId: string, reload: StepProps['reload']) {
+  const { toast } = useShell();
+  const socket = useSocket();
+  const [pending, setPending] = useState<{ id: string; kind: 'stage' | 'facilitate'; text?: string } | null>(null);
+
+  useEffect(() => {
+    if (!pending || socket.status !== 'connected') return;
+    const unsubscribe = socket.subscribe((event) => {
+      if (event.client_request_id !== pending.id) return;
+      if (event.type === 'run.accepted') {
+        unsubscribe();
+        void reload().then(() => {
+          setPending(null);
+          navigate({ page: 'project', projectId, step: 'workspace', question: 0 });
+        });
+      } else if (event.type === 'command.error') {
+        unsubscribe();
+        setPending(null);
+        toast(event.message ?? 'Не удалось начать работу');
+      }
+    });
+    socket.send({ type: 'project.run', project_id: projectId, client_request_id: pending.id, kind: pending.kind, text: pending.text });
+    return unsubscribe;
+  }, [pending, projectId, reload, socket, toast]);
+
+  return {
+    connected: socket.status === 'connected',
+    starting: pending !== null,
+    start: (kind: 'stage' | 'facilitate', text?: string) => {
+      setPending((current) => current ?? { id: crypto.randomUUID(), kind, text });
+    },
+  };
+}
+
+function FacilitatorStart({ project, setProject, reload }: StepProps) {
+  const [text, setText] = useState(project.problem);
+  const { connected, starting, start } = useProjectLaunch(project.id, reload);
+
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (connected && !starting && text.trim()) start('facilitate', text.trim());
+  };
+
+  return (
+    <div className="page">
+      <button className="back" type="button" onClick={() => navigate({ page: 'home' })}><Icon name="back" />Назад</button>
+      <h1>Расскажите о задаче</h1>
+      <Assistant>Что вы хотите решить или получить? Я уточню важное и подключу специалистов к первому разбору.</Assistant>
+      <form onSubmit={submit}>
+        <label className="field">
+          <span>Ваше сообщение</span>
+          <textarea value={text} onChange={(event) => setText(event.target.value)} maxLength={3000} rows={4}
+            placeholder="Кратко опишите задачу своими словами" disabled={starting} />
+        </label>
+        <div className="actions">
+          <button className="button primary" type="submit" disabled={!connected || starting || !text.trim()}>
+            {starting ? 'Отправляем…' : 'Отправить фасилитатору'} <Icon name="arrow" />
+          </button>
+        </div>
+        {starting && <Thinking label={connected ? 'Передаём задачу фасилитатору' : 'Восстанавливаем соединение'} />}
+        {!connected && !starting && <p className="helper" role="status">Подключаемся к серверу…</p>}
+      </form>
+      {!starting && <Upload project={project} onProject={setProject} />}
+    </div>
+  );
 }
 
 function Welcome({ project, go }: StepProps) {
@@ -337,33 +404,11 @@ function TeamPlan({ project, update, go }: StepProps) {
 }
 
 function PlanStep({ project, go, reload }: StepProps) {
-  const { catalog, toast } = useShell();
-  const socket = useSocket();
+  const { catalog } = useShell();
+  const { connected, starting, start } = useProjectLaunch(project.id, reload);
   const scenario = scenarioOf(catalog, project.scenario);
   const [confirmed, setConfirmed] = useState(false);
-  const [starting, setStarting] = useState(false);
   const guessed = assumptions(catalog, project);
-
-  const start = () => {
-    const clientRequestId = crypto.randomUUID();
-    const unsubscribe = socket.subscribe((event) => {
-      if (event.client_request_id !== clientRequestId) return;
-      if (event.type === 'run.accepted') {
-        unsubscribe();
-        void reload().then(() => navigate({ page: 'project', projectId: project.id, step: 'workspace', question: 0 }));
-      } else if (event.type === 'command.error') {
-        unsubscribe();
-        setStarting(false);
-        toast(event.message ?? 'Не удалось начать работу');
-      }
-    });
-    if (!socket.send({ type: 'project.run', project_id: project.id, client_request_id: clientRequestId, kind: 'stage' })) {
-      unsubscribe();
-      toast('Нет соединения с сервером. Попробуйте через несколько секунд.');
-      return;
-    }
-    setStarting(true);
-  };
 
   return (
     <Flow
@@ -422,11 +467,11 @@ function PlanStep({ project, go, reload }: StepProps) {
         Да, задача, команда и ограничения указаны верно
       </label>
       <div className="actions">
-        <button className="button primary" type="button" disabled={!confirmed || starting || socket.status !== 'connected'} onClick={start}>
+        <button className="button primary" type="button" disabled={!confirmed || starting || !connected} onClick={() => start('stage')}>
           {starting ? 'Передаём задачу команде…' : 'Начать работу команды'} <Icon name="arrow" />
         </button>
       </div>
-      {socket.status !== 'connected' && <p className="helper">Подключаемся к серверу…</p>}
+      {!connected && <p className="helper">Подключаемся к серверу…</p>}
     </Flow>
   );
 }

@@ -11,6 +11,7 @@ PUBLIC_EVENT_TYPES = {
     "run.started",
     "context.reset",
     "message.created",
+    "agent.progress",
     "artifact.saved",
     "question.asked",
     "run.completed",
@@ -37,6 +38,8 @@ SAFE_FAILURE_CODES = {
     "hash",
     "size",
     "transport_conflict",
+    "runner_question_unavailable",
+    "cli_question_timeout",
     "backend_task_cancelled",
     "claude_cli_failed",
     "claude_request_failed",
@@ -53,6 +56,7 @@ SAFE_UNKNOWN_CODES = {
     "claude_session_state_uncertain",
 }
 SAFE_CONTEXT_STATES = {"new", "active", "reset", "unavailable"}
+PUBLIC_AGENT_ROLES = ("architect", "cto", "dev", "facilitator", "keeper", "test")
 
 
 class PublicEventDraft(TypedDict):
@@ -155,6 +159,12 @@ def project_public_event_data(event_data: Mapping[str, Any]) -> dict[str, Any]:
             projected["role"] = role
         if isinstance(content, str):
             projected["content"] = content
+    elif event_type == "agent.progress":
+        role = event_data.get("role")
+        state = event_data.get("state")
+        if role not in PUBLIC_AGENT_ROLES or state not in ("working", "finished"):
+            return legacy_redacted_event()
+        projected.update(role=role, state=state)
     elif event_type == "artifact.saved":
         path = _safe_relative_path(event_data.get("path"))
         if path is None:
