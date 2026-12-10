@@ -760,7 +760,9 @@ def test_facilitator_continues_one_runner_run_and_keeps_accepted_answers_after_f
                 return [("run.started", {}),
                         ("message.created", {"role_id": None, "text": "# Восстановленный план"}),
                         ("run.completed", {})]
-            return [("run.started", {}), ask("access", first_text)]
+            return [("run.started", {}),
+                    ("message.created", {"role_id": None, "text": "Открытые вопросы этапа:\n- Доступ\n- День"}),
+                    ask("access", first_text)]
         fork = command["fork_id"]
         accepted = ("user.answer.accepted", {"question_id": fork, "answers": command["answers"]})
         if fork == "access":
@@ -780,6 +782,8 @@ def test_facilitator_continues_one_runner_run_and_keeps_accepted_answers_after_f
             events = run_project(client, project_command(project["id"], "facilitate", "Планируем пилот"))
             first = client.get(path).json()
             assert first["technical_run_id"] == events[0]["run_id"]
+            assert not any(event["type"] == "message.created" for event in events)
+            assert all("Открытые вопросы этапа" not in entry.get("text", "") for entry in first["chat"])
             assert [item["text"] for item in first["question"]] == [first_text]
             assert client.post(f"{path}/approve").status_code == 409
 

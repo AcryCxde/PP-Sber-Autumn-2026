@@ -294,6 +294,8 @@ def stage_chat(runs: list[StageRun], active: StageRun | None) -> list[dict[str, 
         for event in item.activity:
             if item is active and item.run.status in ACTIVE_RUN_STATUSES and isinstance(event["seq"], int):
                 continue  # Активные сообщения клиент получает из replay WebSocket.
+            if item.question and isinstance(event["seq"], int) and "text" in event:
+                continue  # Structured question turns display only the question and its response.
             if event.get("role") == "facilitator" and event.get("text") == item.content:
                 if item.checklist_question or not item.question or all(question["text"] in item.content for question in item.question):
                     continue  # Документ и вопрос имеют отдельное представление.

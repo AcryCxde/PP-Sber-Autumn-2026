@@ -241,6 +241,7 @@ async def run_via_runner(
         manager.relaying.add(transport_run)
         done = False
         repeated_questions = 0
+        pending_messages: list[dict[str, Any]] = []
         while not done:
             for event in transport.events(project, transport_run, after_seq):
                 after_seq = event["seq"]
@@ -249,7 +250,11 @@ async def run_via_runner(
                 if kind == "message.created" and payload["text"].strip():
                     parts.append(payload["text"].strip())
                     role = payload.get("role_id")
-                    await publish(message_created_event(payload["text"].strip(), role=role if role in PUBLIC_AGENT_ROLES else "claude"))
+                    message = message_created_event(parts[-1], role=role if role in PUBLIC_AGENT_ROLES else "claude")
+                    if classic_project:
+                        pending_messages.append(message)
+                    else:
+                        await publish(message)
                 elif kind in {"role.started", "role.completed"} and payload.get("role_id") in PUBLIC_AGENT_ROLES:
                     await publish({
                         "type": "agent.progress",
@@ -273,6 +278,9 @@ async def run_via_runner(
                         })
                 elif kind == "facilitator.question":
                     if classic_project:
+                        # Display the structured question in its form. Model prose can preview later questions.
+                        pending_messages.clear()
+                        parts.clear()
                         questions = payload["questions"]
                         if len(questions) != 1:
                             raise RunnerRunError("runner_question_unavailable")
@@ -291,9 +299,10 @@ async def run_via_runner(
                                 **(accepted_answer or {}), "askedTransportQuestionId": payload["question_id"],
                             }))
                             await session.commit()
-                    text = question_text(payload)
-                    parts.append(text)
-                    await publish(message_created_event(text))
+                    else:
+                        text = question_text(payload)
+                        parts.append(text)
+                        await publish(message_created_event(text))
                     # Для интерфейса проекта: варианты ответа кнопками, а не только текстом.
                     await publish(question_asked_event(payload["questions"]))
                     run_status, keep_transport_run, done = "completed", True, True
@@ -302,6 +311,8 @@ async def run_via_runner(
                         question_key(text) not in previous_answers for text in open_questions(parts[-1])
                     ):
                         raise RunnerRunError("runner_question_unavailable")
+                    for message in pending_messages:
+                        await publish(message)
                     run_status, done = "completed", True
                 elif kind == "run.failed":
                     run_status, error_code, done = "failed", f"runner_{payload['code']}", True
