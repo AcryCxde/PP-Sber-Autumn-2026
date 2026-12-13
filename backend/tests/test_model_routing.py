@@ -302,6 +302,59 @@ def test_classic_project_cli_keeps_one_backend_run_until_all_questions_are_answe
     assert [session for _, session, _ in calls] == [None, *["session-1"] * 4]
 
 
+@pytest.mark.parametrize("tool_outcome", ["missing", "error", "success"])
+def test_project_cli_question_without_permission_denials(tmp_path, monkeypatch, tool_outcome):
+    app, _ = make_app(tmp_path)
+    question = "Какой вариант подтвердить?"
+
+    async def start(prompt, workspace, session=None, **kwargs):
+        lines = [claude_lines("")[0], json.dumps({
+            "type": "assistant", "message": {"content": [{
+                "type": "tool_use", "id": "ask", "name": "AskUserQuestion",
+                "input": {"questions": [{"question": question, "options": [{"label": "Пилот"}]}]},
+            }]},
+        })]
+        if tool_outcome != "missing":
+            lines.append(json.dumps({
+                "type": "user", "message": {"content": [{
+                    "type": "tool_result", "tool_use_id": "ask",
+                    "is_error": tool_outcome == "error", "content": "Пилот",
+                }]},
+            }))
+        lines.append(json.dumps({
+            "type": "result", "is_error": False, "session_id": "session-1",
+            "result": "# План пилота" if tool_outcome == "success" else question,
+        }))
+        return FakeProcess(lines)
+
+    monkeypatch.setattr(main, "start_claude", start)
+    with TestClient(app) as client:
+        login_admin(client, app)
+        assert check(client)["active_model"] == PRIMARY
+        project_id = client.post("/api/projects", json={"example": False}).json()["id"]
+        path = f"/api/projects/{project_id}"
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json(project_command(project_id, "facilitate", "Планируем пилот"))
+            accepted = websocket.receive_json()
+            assert accepted["type"] == "run.accepted", accepted
+
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            state = client.get(path).json()
+            if state["phase"] != "working":
+                break
+            time.sleep(0.03)
+
+        if tool_outcome == "success":
+            assert state["phase"] == "review"
+            assert state["results"][0][0]["content"] == "# План пилота"
+        else:
+            assert state["phase"] == "waiting"
+            assert [item["text"] for item in state["question"]] == [question]
+            assert state["results"] == [[], [], []]
+            assert client.post(f"{path}/approve").status_code == 409
+
+
 def failing_run(*, wrote=False, failure="authentication"):
     events = [json.dumps({"type": "system", "subtype": "init", "session_id": "session-1"})]
     if wrote:

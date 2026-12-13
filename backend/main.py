@@ -840,7 +840,7 @@ async def execute_accepted_run(
             result_event = normalized_event("result")
             has_result = False
             questions.clear()
-            question_calls = 0
+            unresolved_question_calls: list[NormalizedEvent] = []
             tool_calls.clear()
             tool_seen = False
             model_failed = False
@@ -873,9 +873,11 @@ async def execute_accepted_run(
 
                     if event_type == "tool":
                         tool_seen = True
-                        if (routing is not None or implementer_cli or project_cli) and event_data.get("name") == "AskUserQuestion":
-                            question_calls += 1
-                            questions = cli_questions(event_data.get("input")) or questions
+                        if event_data.get("name") == "AskUserQuestion":
+                            if project_cli:
+                                unresolved_question_calls.append(event_data)
+                            elif routing is not None or implementer_cli:
+                                questions = cli_questions(event_data.get("input")) or questions
                         if event_data.get("tool_id"):
                             tool_calls[str(event_data["tool_id"])] = event_data
                         continue
@@ -884,6 +886,14 @@ async def execute_accepted_run(
                         tool_seen = True
                         tool_id = event_data.get("tool_id")
                         tool_call = tool_calls.pop(str(tool_id), None) if tool_id else None
+                        if (
+                            project_cli
+                            and tool_call
+                            and tool_call.get("name") == "AskUserQuestion"
+                            and event_data.get("result_confirmed") is True
+                            and event_data.get("is_error") is not True
+                        ):
+                            unresolved_question_calls.remove(tool_call)
                         if (
                             tool_call
                             and tool_call.get("name") == "Write"
@@ -943,22 +953,26 @@ async def execute_accepted_run(
             )
             if routing is not None and model_failed and (exit_code != 0 or result_is_error or not has_result):
                 failed_model = admission.execution_model
+            denials = result_event.get("permission_denials")
+            denied_question = isinstance(denials, list) and any(
+                isinstance(item, dict) and item.get("tool_name") == "AskUserQuestion" for item in denials
+            )
+            project_question_pending = project_cli and (bool(unresolved_question_calls) or denied_question)
+            if project_question_pending:
+                assistant_parts.clear()
             if exit_code == 0 and not has_result:
                 run_status = "outcome_unknown"
                 error_code = "claude_session_state_uncertain"
             elif exit_code == 0 and not result_is_error:
                 run_status = "completed"
-                denials = result_event.get("permission_denials")
-                denied_question = isinstance(denials, list) and any(
-                    isinstance(item, dict) and item.get("tool_name") == "AskUserQuestion" for item in denials
-                )
-                if project_cli and denied_question:
-                    assistant_parts.clear()
+                if project_question_pending:
                     if observed_session_id is None:
                         run_status, error_code = "failed", "runner_question_unavailable"
                         break
                     resume_session_id = observed_session_id
-                    if question_calls != 1 or len(questions) != 1:
+                    if len(unresolved_question_calls) == 1:
+                        questions = cli_questions(unresolved_question_calls[0].get("input"))
+                    if len(unresolved_question_calls) != 1 or len(questions) != 1:
                         cli_question_repairs += 1
                         if cli_question_repairs > 3:
                             run_status, error_code = "failed", "runner_question_unavailable"
