@@ -747,9 +747,12 @@ async def append_event(
     session: AsyncSession,
     run_id: str,
     event_data: Mapping[str, Any],
+    *,
+    commit: bool = True,
 ) -> Event:
     event = await _append_event_in_transaction(session, run_id, event_data)
-    await session.commit()
+    if commit:
+        await session.commit()
     return event
 
 
@@ -1250,14 +1253,13 @@ async def finalize_artifact_confirmation_failure(
     return finalization.terminal_event
 
 
-async def reconcile_orphaned_runs(session: AsyncSession) -> list[Event]:
-    active_runs = list(
-        await session.scalars(
-            select(Run)
-            .where(Run.status.in_(ACTIVE_RUN_STATUSES))
-            .order_by(Run.id)
-        )
-    )
+async def reconcile_orphaned_runs(
+    session: AsyncSession, *, keep_run_ids: Collection[str] = (),
+) -> list[Event]:
+    statement = select(Run).where(Run.status.in_(ACTIVE_RUN_STATUSES)).order_by(Run.id)
+    if keep_run_ids:
+        statement = statement.where(Run.id.not_in(keep_run_ids))
+    active_runs = list(await session.scalars(statement))
     terminal_events: list[Event] = []
     for run in active_runs:
         # Delivery recovery remains independent: a saved file is not evidence

@@ -1,6 +1,7 @@
 """Проекты CoreTeams: подготовка, этапы с версиями, материалы и изоляция владельца."""
 
 import json
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 
 import backend.materials as materials
 import backend.main as main_module
+from backend.db import Database
 from backend.tests.auth_helpers import PASSWORD, sign_in
 from backend.tests.test_history_api import FakeProcess, claude_lines, make_app
 
@@ -236,6 +238,80 @@ def test_facilitator_keeps_all_unanswered_questions_until_resolved(tmp_path, mon
 
         run_project(client, project_command(project["id"]))
         assert all(question in prompts[-1] for question in questions)
+
+
+def test_cli_question_resumes_same_run_after_backend_restart(tmp_path, monkeypatch) -> None:
+    questions = ["Какая площадка доступна?", "На какой день она согласована?"]
+    calls = []
+
+    async def start(prompt, workspace, resume_session_id=None, *, permission_mode=None):
+        calls.append((prompt, resume_session_id))
+        if len(calls) > len(questions):
+            return FakeProcess(claude_lines("# План согласован"))
+        lines = claude_lines("")
+        lines[1] = json.dumps({
+            "type": "assistant", "message": {"content": [{
+                "type": "tool_use", "id": "ask", "name": "AskUserQuestion",
+                "input": {"questions": [{"question": questions[len(calls) - 1], "options": []}]},
+            }]},
+        })
+        return FakeProcess(lines)
+
+    def wait_for(client, path, phase):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            state = client.get(path).json()
+            if state["phase"] == phase:
+                return state
+            time.sleep(0.03)
+        pytest.fail(f"Expected {phase}, got {state['phase']}")
+
+    monkeypatch.setattr(main_module, "start_claude", start)
+    app = make_app(tmp_path)
+    with TestClient(app) as client:
+        sign_in(client)
+        cookies = dict(client.cookies)
+        project = client.post("/api/projects", json={"example": False}).json()
+        path = f"/api/projects/{project['id']}"
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json(project_command(project["id"], "facilitate", "Планируем пилот"))
+            accepted = websocket.receive_json()
+        assert accepted["type"] == "run.accepted"
+        run_id = accepted["run_id"]
+
+        first = wait_for(client, path, "waiting")
+        first_reply = {
+            "run_id": run_id, "question_id": first["question_id"],
+            "request_id": str(uuid4()), "answer": "Студия",
+        }
+        assert client.post(f"{path}/cli-answer", json=first_reply).status_code == 200
+        second = wait_for(client, path, "waiting")
+        assert second["question"][0]["text"] == questions[1]
+        assert second["question_id"] != first["question_id"]
+
+    restarted_app = main_module.create_app(Database(app.state.database.url), app.state.settings)
+    with TestClient(restarted_app, cookies=cookies) as client:
+        reopened = client.get(path).json()
+        assert reopened["phase"] == "waiting"
+        assert reopened["technical_run_id"] == reopened["active_run_id"] == run_id
+        assert reopened["question_id"] == second["question_id"]
+        assert reopened["question"] == second["question"]
+        assert reopened["chat"] == second["chat"]
+        assert client.post(f"{path}/cli-answer", json=first_reply).status_code == 200
+        assert client.post(f"{path}/approve").status_code == 409
+        second_reply = {
+            "run_id": run_id, "question_id": reopened["question_id"],
+            "request_id": str(uuid4()), "answer": "Во вторник",
+        }
+        assert client.post(f"{path}/cli-answer", json=second_reply).status_code == 200
+        final = wait_for(client, path, "review")
+        assert final["technical_run_id"] == final["results"][0][0]["run_id"] == run_id
+        assert final["runs_count"] == 1
+        assert [item["text"] for item in final["chat"]].count("Во вторник") == 1
+        assert final["duration_ms"] == 3750
+
+    assert [session_id for _, session_id in calls] == [None, "session-1", "session-1"]
+    assert "Во вторник" in calls[-1][0]
 
 
 def test_invalid_transitions_are_rejected(tmp_path, claude) -> None:

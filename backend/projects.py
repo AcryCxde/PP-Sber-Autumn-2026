@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 import re
+import time
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -555,6 +556,9 @@ async def save_cli_answer(
             raise ProjectRunError("idempotency_conflict", "Этот ключ уже использован для другого ответа.")
     if phase != "waiting" or last is None or last is not entry or last.cli_question_id != question_id:
         raise ProjectRunError("stale_question", "Вопрос изменился. Обновите проект и ответьте на текущий вопрос.")
+    pause = evidence.get("cliCheckpoint")
+    if pause is not None and time.time() >= pause["expiresAt"]:
+        raise ProjectRunError("stale_question", "Время ожидания ответа истекло. Повторите этап.")
     assert last.question and len(last.question) == 1
     entry.link.confirmed_answer = {
         **evidence,
