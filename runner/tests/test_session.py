@@ -484,7 +484,7 @@ async def test_docx_output_is_resolved_from_project_root_not_process_cwd(
         assert await run is Exit.STOPPED
         assert env.commit.turns == ["c1"]
         assert validated == [([
-            "ctrunner-docx", "validate", "--input", "coreteams/result.md",
+            "/usr/local/bin/ctrunner-docx", "validate", "--input", "coreteams/result.md",
             "--output", "coreteams/result.docx",
         ], env.project.resolve())]
     finally:

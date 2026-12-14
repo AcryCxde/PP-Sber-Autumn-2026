@@ -388,10 +388,19 @@ class Session:
             source.decode("utf-8")
             if exported.stat().st_size > 20 * 1024 * 1024:
                 raise ValueError("docx_too_large")
-            completed = subprocess.run(
-                ["ctrunner-docx", "validate", "--input", output.canonical_path,
-                 "--output", output.export_path],
-                cwd=project_root, check=False, capture_output=True, text=True,
+            completed = subprocess.run(  # noqa: S603 — fixed tool; paths passed as argv
+                [
+                    "/usr/local/bin/ctrunner-docx",
+                    "validate",
+                    "--input",
+                    output.canonical_path,
+                    "--output",
+                    output.export_path,
+                ],
+                cwd=project_root,
+                check=False,
+                capture_output=True,
+                text=True,
                 timeout=30,
             )
             if completed.returncode != 0:

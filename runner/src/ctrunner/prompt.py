@@ -29,14 +29,19 @@ def task_prompt(cmd: MessageCmd) -> str:
     if cmd.output is None:
         return result
     output = cmd.output
+    build_command = (
+        f"ctrunner-docx build --input {_one_line(output.canonical_path)} "
+        f"--output {_one_line(output.export_path)}"
+    )
     contract = [
         OUTPUT_TITLE,
         f"- Канонический Markdown: {_one_line(output.canonical_path)}",
         f"- DOCX для выдачи: {_one_line(output.export_path)}",
         f"- Генератор: {_one_line(output.generator)}",
         "Сначала сохрани полный итоговый Markdown. Затем обязательно вызови Bash-команду:",
-        f"ctrunner-docx build --input {_one_line(output.canonical_path)} --output {_one_line(output.export_path)}",
-        "Не создавай свой converter и не устанавливай пакеты. Не объявляй результат готовым при ошибке команды.",
+        build_command,
+        "Не создавай свой converter и не устанавливай пакеты. "
+        "Не объявляй результат готовым при ошибке команды.",
     ]
     return "\n".join([result, "", *contract])
 

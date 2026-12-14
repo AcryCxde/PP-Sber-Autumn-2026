@@ -42,7 +42,8 @@ def test_docx_contract_is_rendered_and_journaled() -> None:
     )
     cmd = MessageCmd("c1", "go", output=output)
     prompt = task_prompt(cmd)
-    assert "ctrunner-docx build --input coreteams/result.md --output coreteams/result.docx" in prompt
+    command = "ctrunner-docx build --input coreteams/result.md --output coreteams/result.docx"
+    assert command in prompt
     assert turn_started_payload(prompt, cmd)["output"] == {
         "format": "docx", "canonical_path": "coreteams/result.md",
         "export_path": "coreteams/result.docx", "generator": "coreteams-docx-node-v1",
