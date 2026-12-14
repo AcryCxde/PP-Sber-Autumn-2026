@@ -100,17 +100,24 @@ def document_path(document_id: str, stages: list[dict[str, Any]]) -> str:
     return document_id
 
 
-def _document_of(path: str, stage_ids: set[str]) -> tuple[str, str] | None:
-    """Public product document, restricted to an exact planned-stage Markdown path.
+def _document_of(path: str, run_stage: str, stage_ids: set[str]) -> tuple[str, str] | None:
+    """Classify a public product document while excluding framework-private paths.
 
-    Runner checkpoints may contain role memory, scratch drafts and framework state. Those
-    files remain durable runner artifacts, but they are not product documents and must
-    never be projected into the user-facing workspace.
+    Noncanonical deliverables such as a generated spreadsheet remain downloadable. Role
+    memory, scratch drafts and framework state stay durable but are never user-facing.
     """
     match = re.fullmatch(rf"{DOCUMENTS_DIR}/([^/]+)\.md", path)
     if match and match.group(1) in stage_ids:
         return match.group(1), match.group(1)
-    return None
+    parts = path.split("/")
+    if (
+        not parts
+        or any(not part or part in {".", ".."} or part.startswith(".") for part in parts)
+        or parts[0] in {"materials", "notes", "project"}
+        or (parts[0] == DOCUMENTS_DIR and len(parts) > 1 and parts[1] == "_work")
+    ):
+        return None
+    return run_stage, path
 
 
 def _title(content: str, fallback: str) -> str:
@@ -530,7 +537,7 @@ async def load_workspace(session: AsyncSession, project: Project) -> Workspace:
             item for item in artifacts
             if owner[item.run_id] is chain and item.id not in export_artifact_ids
         ):
-            document = _document_of(artifact.path, stage_ids)
+            document = _document_of(artifact.path, chain.product.stage_id, stage_ids)
             if document is None:
                 continue
             stage_id, document_id = document

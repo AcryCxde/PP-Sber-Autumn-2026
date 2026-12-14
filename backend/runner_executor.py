@@ -122,7 +122,7 @@ async def run_via_runner(
                 raise RunnerRunError("storage") from error
         if stored is None and (content is None or "\x00" in content):
             raise RunnerRunError("encoding")
-        if payload["path"].endswith(".docx"):
+        if output_spec is not None and payload["path"] == output_spec["export_path"]:
             if stored is None:
                 raise RunnerRunError("storage")
             try:

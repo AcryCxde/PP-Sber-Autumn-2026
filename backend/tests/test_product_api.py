@@ -150,6 +150,7 @@ def test_initial_run_saves_stage_documents_and_replays_by_key(tmp_path, claude) 
             ("coreteams/_work/editor-draft.md", "# Служебный черновик"),
             ("project/roles/editor/context.md", "# [Role]: Private Context"),
             ("notes/extra.md", "Черновик"),
+            ("budget.xlsx", "Данные для скачивания"),
         ])
         run_body = {**body, "stageId": "understand", "fileIds": [file_id]}
         key = str(uuid4())
@@ -166,7 +167,11 @@ def test_initial_run_saves_stage_documents_and_replays_by_key(tmp_path, claude) 
     docs = {(item["stageId"], item["documentId"]): item for item in run["artifacts"]}
     assert docs[("understand", "understand")]["title"] == "Разбор задачи"
     assert docs[("options", "options")]["content"] == "# Варианты решения\nВариант А"
-    assert set(docs) == {("understand", "understand"), ("options", "options")}
+    assert set(docs) == {
+        ("understand", "understand"),
+        ("options", "options"),
+        ("understand", "budget.xlsx"),
+    }
     assert all(item["saved"] and item["savedAt"].endswith("Z") for item in run["artifacts"])
     assert [message["role"] for message in run["messages"]] == ["user", "facilitator"]
     assert run["usage"] == {"requests": 1, "computeSeconds": 1.25, "cost": 0.0123, "currency": "USD"}
