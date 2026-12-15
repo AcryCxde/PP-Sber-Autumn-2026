@@ -38,7 +38,7 @@ from backend.db import Database
 from backend.artifact_files import save_agent_file
 from backend.materials import MATERIALS_DIR, conversation_materials, materials_note, write_workspace_materials
 from backend.model_routing import ModelRouting, provider_failure
-from backend.models import Event, Message, ProductRun, ProjectRun, Run, User
+from backend.models import Event, Message, Run, User
 from backend.parser import (
     NormalizedEvent,
     normalized_event,
@@ -438,31 +438,6 @@ async def execute_accepted_run(
     admission_attempt_id = str(uuid4())
     recovery_stopping = asyncio.Event()
     routing: ModelRouting | None = getattr(app_state, "model_routing", None)
-    if app_state.settings.executor == "runner":
-        async with app_state.database.session() as session:
-            product = await session.scalar(
-                select(ProductRun)
-                .join(ProjectRun, ProjectRun.product_run_id == ProductRun.id)
-                .where(ProjectRun.run_id == acceptance.run_id)
-            )
-        if product is not None and product.output_format == "docx":
-            project = app_state.runner_manager.project_id(acceptance.conversation_id)
-            if (
-                not app_state.settings.runner_docx_export_enabled
-                or not app_state.runner_manager.bridge.is_connected(project)
-                or not app_state.runner_manager.bridge.supports(project, "docx_export_v1")
-            ):
-                async with app_state.database.session() as session:
-                    final = await finalize_run(
-                        session,
-                        acceptance.run_id,
-                        assistant_content=None,
-                        status="failed",
-                        exit_code=None,
-                        error_code="output_format_unavailable",
-                    )
-                await deliver_event(final.terminal_event)
-                return
     # Keep the ordinary admission call for deployments without routing.
     routing_options = {"model_routing": True} if routing is not None else {}
 
