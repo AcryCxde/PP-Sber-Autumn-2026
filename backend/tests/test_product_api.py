@@ -264,12 +264,27 @@ def test_answers_continue_the_same_run(tmp_path, claude) -> None:
     assert len(claude.prompts) == 2
 
 
-def test_invalid_output_format_is_rejected(tmp_path) -> None:
+@pytest.mark.parametrize("value", ["exe", [], {}])
+def test_invalid_output_format_is_rejected(tmp_path, value) -> None:
     with TestClient(make_app(tmp_path)) as client:
         sign_in(client)
-        response = post(client, "projects", plan(outputFormat="exe"))
+        response = post(client, "projects", plan(outputFormat=value))
     assert response.status_code == 422
     assert response.json()["code"] == "invalid_output_format"
+
+
+def test_docx_is_rejected_before_run_acceptance_when_executor_cannot_export(tmp_path) -> None:
+    with TestClient(make_app(tmp_path)) as client:
+        sign_in(client)
+        capabilities = client.get("/api/v2/capabilities")
+        body = plan(outputFormat="docx")
+        project_id = post(client, "projects", body).json()["id"]
+        response = post(client, f"projects/{project_id}/runs", {
+            **body, "stageId": "understand", "fileIds": [],
+        })
+    assert capabilities.json() == {"outputFormats": {"md": True, "docx": False}}
+    assert response.status_code == 503
+    assert response.json()["code"] == "output_format_unavailable"
 
 
 def test_approval_receipt_and_zip_for_exact_version(tmp_path, claude) -> None:

@@ -308,7 +308,10 @@ class GatewayClient:
                 project_id=self._project_id, runner_version=self._runner_version,
                 session_id=self._session_id, last_seq=self._last_seq(),
             )  # fmt: skip
-            hello["capabilities"] = {"harness_diagnostic_rejection_v1": True}
+            hello["capabilities"] = {
+                **hello["capabilities"],
+                "harness_diagnostic_rejection_v1": True,
+            }
             await ws.send(json.dumps(hello, ensure_ascii=False))
             async with asyncio.timeout(10):
                 welcome = json.loads(await ws.recv())

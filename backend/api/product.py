@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.history import SessionDependency
 from backend.auth import CurrentUser
+from backend.containers import ContainerError
 from backend.materials import MAX_FILE_BYTES, MaterialError, check_upload
 from backend.model_routing import MODEL_ERROR_MESSAGES, RETRYABLE_MODEL_ERRORS, select_execution_model
 from backend.models import (
@@ -135,7 +136,10 @@ class ApproveBody(BaseModel):
 
 
 def parse(model: type[BaseModel], body: dict[str, Any]) -> Any:
-    if issubclass(model, PlanBody) and body.get("outputFormat", "md") not in {"md", "docx"}:
+    output_format = body.get("outputFormat", "md")
+    if issubclass(model, PlanBody) and (
+        not isinstance(output_format, str) or output_format not in {"md", "docx"}
+    ):
         raise ProductError(422, "invalid_output_format", "Неподдерживаемый формат результата")
     try:
         return model.model_validate(body)
@@ -206,6 +210,31 @@ async def start(
     from backend import main
 
     state = request.app.state
+    if product.output_format == "docx":
+        if (
+            state.settings.executor != "runner"
+            or not state.settings.runner_docx_export_enabled
+            or getattr(state, "storage", None) is None
+        ):
+            raise ProductError(503, "output_format_unavailable", "DOCX сейчас недоступен")
+        manager = state.runner_manager
+        bridge = manager.bridge
+        try:
+            runner_project = manager.project_id(project.conversation_id)
+            await manager.ensure_running(runner_project)
+        except ContainerError:
+            raise ProductError(
+                503, "output_format_unavailable", "DOCX сейчас недоступен"
+            ) from None
+        deadline = asyncio.get_running_loop().time() + state.settings.runner_connect_timeout_seconds
+        while not bridge.is_connected(runner_project):
+            if asyncio.get_running_loop().time() >= deadline:
+                raise ProductError(
+                    503, "output_format_unavailable", "DOCX сейчас недоступен"
+                )
+            await asyncio.sleep(0.1)
+        if not bridge.supports(runner_project, "docx_export_v1"):
+            raise ProductError(503, "output_format_unavailable", "DOCX сейчас недоступен")
     implementer_cli = state.settings.executor == "cli" and IMPLEMENTER_ROLE in (project.product or {}).get("team", [])
     if getattr(state, "model_routing", None) is not None:
         _, error_code = await select_execution_model(session, lock=False)
@@ -269,6 +298,21 @@ async def start(
     finally:
         if not ready.done():
             ready.cancel()
+
+
+@router.get("/capabilities")
+async def capabilities(request: Request) -> dict[str, Any]:
+    settings = request.app.state.settings
+    return {
+        "outputFormats": {
+            "md": True,
+            "docx": (
+                settings.executor == "runner"
+                and settings.runner_docx_export_enabled
+                and getattr(request.app.state, "storage", None) is not None
+            ),
+        }
+    }
 
 
 @router.post("/projects", status_code=status.HTTP_201_CREATED)

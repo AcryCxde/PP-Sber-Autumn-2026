@@ -27,6 +27,30 @@ def test_auth_project_binding_and_no_public_command_endpoint(tmp_path):
         assert client.post("/v1/runner/commands", json={}).status_code == 404
 
 
+def test_capabilities_are_recorded_without_dropping_docx(tmp_path):
+    transport = RunnerTransport(tmp_path / "transport.db")
+    app = create_runner_app(transport, {"p1": "test-token-p1"})
+    with TestClient(app) as client:
+        with client.websocket_connect(
+            "/v1/runner", headers={"Authorization": "Bearer test-token-p1"}
+        ) as ws:
+            ws.send_json({
+                "v": 1,
+                "type": "hello",
+                "project_id": "p1",
+                "runner_version": "0.1",
+                "last_seq": 0,
+                "session_id": None,
+                "capabilities": {
+                    "docx_export_v1": True,
+                    "harness_diagnostic_rejection_v1": True,
+                },
+            })
+            assert ws.receive_json()["type"] == "welcome"
+            assert app.state.runner_bridge.supports("p1", "docx_export_v1")
+            assert app.state.runner_bridge.connected_capability("docx_export_v1")
+
+
 def test_duplicate_project_connection_and_wrong_wire_version(tmp_path):
     app = create_runner_app(RunnerTransport(tmp_path / "transport.db"), {"p1": "test-token-p1"})
     hello = {"v": 1, "type": "hello", "project_id": "p1",

@@ -499,6 +499,7 @@ async def load_workspace(session: AsyncSession, project: Project) -> Workspace:
     stages = (project.product or {}).get("stages", [])
     stage_ids = {stage["id"] for stage in stages}
     titles = {stage["id"]: stage["title"] for stage in stages}
+    docx_export_path = f"{DOCUMENTS_DIR}/{stages[-1]['id']}.docx" if stages else None
     versions: dict[tuple[str, str], int] = {}
     artifacts = list(await session.scalars(
         select(Artifact).where(Artifact.run_id.in_(list(owner))).order_by(Artifact.id)
@@ -535,7 +536,12 @@ async def load_workspace(session: AsyncSession, project: Project) -> Workspace:
     for chain in chains.values():
         for artifact in (
             item for item in artifacts
-            if owner[item.run_id] is chain and item.id not in export_artifact_ids
+            if owner[item.run_id] is chain
+            and item.id not in export_artifact_ids
+            and not (
+                chain.product.output_format == "docx"
+                and artifact.path == docx_export_path
+            )
         ):
             document = _document_of(artifact.path, chain.product.stage_id, stage_ids)
             if document is None:

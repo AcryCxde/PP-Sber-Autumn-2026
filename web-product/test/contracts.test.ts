@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CtfApi, ApiError, recoverRejectedOperation, assertDraftCurrent, draftStorageChanged } from "../src/api.ts";
+import {
+  CtfApi, ApiError, recoverRejectedOperation, assertDraftCurrent, draftStorageChanged,
+  parseCapabilities,
+} from "../src/api.ts";
 import {
   parseRun, parseQuestion, buildAnswers, mergeRun, mergeRework, newProject,
   projectArtifacts, projectRuns, artifactRunId, preferredArtifact, parseApproval, approved, readProjects,
@@ -229,6 +232,10 @@ test("definite request rejection unlocks editing while ambiguous outcomes retain
   assert.equal(recoverRejectedOperation(project, "other-operation", new ApiError("bad", undefined, 422)), project);
 });
 test("output format survives payload, migration and verified export parsing", () => {
+  assert.deepEqual(parseCapabilities({ outputFormats: { md: true, docx: false } }), {
+    outputFormats: { md: true, docx: false },
+  });
+  assert.throws(() => parseCapabilities({ outputFormats: { md: true } }));
   const project = newProject();
   project.outputFormat = "docx";
   assert.equal(projectPayload(project).outputFormat, "docx");

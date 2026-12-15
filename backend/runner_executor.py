@@ -16,6 +16,7 @@ import hashlib
 import io
 import logging
 import sqlite3
+import time
 import zipfile
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -27,7 +28,7 @@ from backend.artifact_confirmations import reconcile_artifact_confirmations
 from backend.ai_access import AdmissionResult, AdmissionState
 from backend.harness_estimate import catch_up
 from backend.containers import ContainerError, ContainerManager
-from backend.models import ArtifactExport, Event, ProductRun, Project, ProjectRun
+from backend.models import Artifact, ArtifactExport, Event, ProductRun, Project, ProjectRun
 from backend.materials import conversation_materials, materials_note
 from backend.public_events import message_created_event, question_asked_event
 from backend.repository import (
@@ -111,6 +112,7 @@ async def run_via_runner(
         if "sha256" in payload and actual_sha256 != payload["sha256"]:
             raise RunnerRunError("hash")
         content, _ = text_preview(data, app_state.settings.artifact_max_download_bytes)
+        is_output_export = output_spec is not None and payload["path"] == output_spec["export_path"]
         stored = None
         try:
             stored = await store_file(
@@ -122,7 +124,7 @@ async def run_via_runner(
                 raise RunnerRunError("storage") from error
         if stored is None and (content is None or "\x00" in content):
             raise RunnerRunError("encoding")
-        if output_spec is not None and payload["path"] == output_spec["export_path"]:
+        if is_output_export:
             if stored is None:
                 raise RunnerRunError("storage")
             try:
@@ -196,7 +198,6 @@ async def run_via_runner(
         if acceptance.context_mode == "reset":
             await manager.discard(project, reason="context_reset")
 
-        await manager.ensure_running(project, run_id=run_id)
         async with database.session() as session:
             product = await session.scalar(
                 select(ProductRun)
@@ -219,6 +220,15 @@ async def run_via_runner(
                         "export_path": canonical.removesuffix(".md") + ".docx",
                         "generator": "coreteams-docx-node-v1",
                     }
+        await manager.ensure_running(project, run_id=run_id)
+        if product is not None and product.output_format == "docx":
+            deadline = time.monotonic() + app_state.settings.runner_connect_timeout_seconds
+            while not manager.bridge.is_connected(project):
+                if time.monotonic() >= deadline:
+                    raise RunnerRunError("output_format_unavailable")
+                await asyncio.sleep(POLL_SECONDS)
+            if not manager.bridge.supports(project, "docx_export_v1"):
+                raise RunnerRunError("output_format_unavailable")
         materials = await conversation_materials(database, acceptance.conversation_id, run_id=acceptance.run_id)
         if materials is not None:
             await manager.replace_materials(
@@ -304,6 +314,25 @@ async def run_via_runner(
             canonical = saved_artifacts.get(output_spec["canonical_path"])
             exported = saved_artifacts.get(output_spec["export_path"])
             if canonical is None or exported is None or canonical[3] != exported[3]:
+                raise RunnerRunError("output_contract_failed")
+            storage = getattr(app_state, "storage", None)
+            if storage is None:
+                raise RunnerRunError("storage")
+            async with database.session() as session:
+                exported_artifact = await session.get(Artifact, exported[0])
+                export_key = exported_artifact.storage_key if exported_artifact is not None else None
+            if not export_key:
+                raise RunnerRunError("storage")
+            try:
+                stored_export = await storage.get_bounded(
+                    export_key, app_state.settings.runner_docx_max_output_bytes
+                )
+            except StorageError as error:
+                raise RunnerRunError("storage") from error
+            if (
+                len(stored_export) != exported[2]
+                or hashlib.sha256(stored_export).hexdigest() != exported[1]
+            ):
                 raise RunnerRunError("output_contract_failed")
             async with database.session() as session:
                 product = await session.scalar(

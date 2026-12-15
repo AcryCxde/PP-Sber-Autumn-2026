@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError, CtfApi, recoverRejectedOperation, assertDraftCurrent, draftStorageChanged } from "./api.ts";
+import {
+  ApiError, CtfApi, recoverRejectedOperation, assertDraftCurrent, draftStorageChanged,
+  type ProductCapabilities,
+} from "./api.ts";
 import { FacilitatorQuestions } from "./FacilitatorQuestions.tsx";
 import { CsvSkillPanel } from "./CsvSkillPanel.tsx";
 import { ImplementerSkillPanel } from "./ImplementerSkillPanel.tsx";
@@ -161,8 +164,12 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     [tourStep, setTourStep] = useState(0),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
-    [notice, setNotice] = useState("");
+    [notice, setNotice] = useState(""),
+    [capabilities, setCapabilities] = useState<ProductCapabilities>({
+      outputFormats: { md: true, docx: false },
+    });
   const [stageId, setStageId] = useState("understand"),
+    [stageChosen, setStageChosen] = useState(false),
     [documentId, setDocumentId] = useState(""),
     [artifactId, setArtifactId] = useState(""),
     [sideTab, setSideTab] = useState<"artifacts" | "team" | "usage">(
@@ -225,6 +232,20 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     else if (incoming.status !== "running" && study.active()?.mode === "wait")
       study.mode("active");
   }
+  useEffect(() => {
+    if (!api.available) return;
+    let active = true;
+    api.capabilities()
+      .then(value => {
+        if (active) setCapabilities(value);
+      })
+      .catch(() => {
+        if (active) setCapabilities({ outputFormats: { md: true, docx: false } });
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
   useEffect(() => {
     api.onMetric = (name, fields) => {
       const context = studyContext.current;
@@ -313,6 +334,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
       setActiveId(next.id);
       setView("onboard");
       setStageId(next.stages[0].id);
+      setStageChosen(false);
       setArtifactId("");
       setError("");
       setNotice("");
@@ -345,6 +367,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     setSample(false);
     setView(project.step === 4 ? "workspace" : "onboard");
     setStageId(project.run?.stageId || project.stages[0].id);
+    setStageChosen(false);
     setArtifactId("");
     setError("");
     setNotice("");
@@ -732,7 +755,9 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
   ]);
   const selectedStage = p?.stages.find((s) => s.id === stageId) || p?.stages[0];
   const artifacts = p ? projectArtifacts(p) : [];
-  const preferred = p && selectedStage ? preferredArtifact(p, selectedStage.id) : undefined;
+  const preferred = p && selectedStage && !stageChosen
+    ? preferredArtifact(p, selectedStage.id)
+    : undefined;
   const displayStage = p?.stages.find((s) => s.id === preferred?.stageId) || selectedStage;
   const stageArtifacts = artifacts.filter((a) => a.stageId === displayStage?.id);
   const documents = Array.from(
@@ -808,6 +833,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     if (i === 4) {
       setView("workspace");
       setStageId(run?.stageId || p.stages[0].id);
+      setStageChosen(false);
       setSideTab("artifacts");
       return;
     }
@@ -937,6 +963,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
               className={`nav-button stage-nav${active ? " active" : ""}${phaseApproved ? " done" : ""}`}
               onClick={() => {
                 setStageId(s.id);
+                setStageChosen(true);
                 setDocumentId("");
                 setArtifactId("");
                 setSideTab("artifacts");
@@ -1322,6 +1349,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                             setSample(true);
                             setView("workspace");
                             setStageId("options");
+                            setStageChosen(true);
                             setArtifactId("");
                             setSideTab("artifacts");
                             setError("");
@@ -1746,18 +1774,22 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           <p className="section-kicker">03 / ФОРМАТ ИТОГОВОГО РЕЗУЛЬТАТА</p>
                           <h2 className="section-title">Что подготовить для скачивания</h2>
                           <div className="actions" role="group" aria-label="Формат итогового результата">
-                            {(["md", "docx"] as const).map((format) => (
-                              <button
-                                key={format}
-                                type="button"
-                                className={p.outputFormat === format ? "primary" : "secondary"}
-                                aria-pressed={p.outputFormat === format}
-                                disabled={block}
-                                onClick={() => patch({ outputFormat: format })}
-                              >
-                                {format === "md" ? "Markdown" : format.toUpperCase()}
-                              </button>
-                            ))}
+                            {(["md", "docx"] as const).map((format) => {
+                              const available = capabilities.outputFormats[format];
+                              return (
+                                <button
+                                  key={format}
+                                  type="button"
+                                  className={p.outputFormat === format ? "primary" : "secondary"}
+                                  aria-pressed={p.outputFormat === format}
+                                  disabled={block || !available}
+                                  title={!available ? "Формат недоступен в текущей конфигурации" : undefined}
+                                  onClick={() => patch({ outputFormat: format })}
+                                >
+                                  {format === "md" ? "Markdown" : format.toUpperCase()}
+                                </button>
+                              );
+                            })}
                           </div>
                           <p className="helper">
                             Этапы сохраняются в Markdown. При выборе DOCX модель в runner вызовет фиксированный Node.js-инструмент, а backend проверит и сохранит оба файла итогового этапа.
@@ -1785,6 +1817,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                             patch({ step: 4 });
                             setView("workspace");
                             setStageId(p.stages[0].id);
+                            setStageChosen(false);
                             setSideTab("artifacts");
                           }}
                         >
@@ -2013,7 +2046,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                               void perform("rework", {
                                 ...projectPayload(p),
                                 text: p.draftMessage.trim(),
-                                stageId: selectedStage?.id,
+                                stageId: a.stageId,
                                 parentRunId: run!.id,
                                 sourceArtifactId: a.id,
                                 documentId: a.documentId,
@@ -2241,7 +2274,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                       Скачать {exported.requestedFormat.toUpperCase()} · {bytes(exported.file.sizeBytes ?? 0)}
                                     </a>
                                   ) : null}
-                                  {a.file && !sample && p.outputFormat === "md" ? (
+                                  {a.file && !sample && (p.outputFormat === "md" || a.documentId !== a.stageId) ? (
                                     <a
                                       className="secondary"
                                       href={a.file.downloadUrl}
@@ -2253,7 +2286,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                         })
                                       }
                                     >
-                                      Скачать Markdown
+                                      Скачать {a.file.name}
                                       {a.file.sizeBytes !== null ? ` · ${bytes(a.file.sizeBytes)}` : ""}
                                     </a>
                                   ) : null}

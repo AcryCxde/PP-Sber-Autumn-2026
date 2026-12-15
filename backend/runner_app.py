@@ -51,6 +51,13 @@ class RunnerBridge:
     def supports(self, project: str, capability: str) -> bool:
         return capability in self._capabilities.get(project, frozenset())
 
+    def connected_capability(self, capability: str) -> bool:
+        """Whether every currently connected runner advertises a capability."""
+        return bool(self._connections) and all(
+            capability in self._capabilities.get(project, frozenset())
+            for project in self._connections
+        )
+
     async def start(self) -> None:
         if self._monitor is None:
             self._monitor = asyncio.create_task(self._watch())
