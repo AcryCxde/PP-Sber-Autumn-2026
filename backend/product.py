@@ -540,7 +540,7 @@ async def load_workspace(session: AsyncSession, project: Project) -> Workspace:
             and item.id not in export_artifact_ids
             and not (
                 chain.product.output_format == "docx"
-                and artifact.path == docx_export_path
+                and item.path == docx_export_path
             )
         ):
             document = _document_of(artifact.path, chain.product.stage_id, stage_ids)
