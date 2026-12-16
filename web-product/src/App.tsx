@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError, CtfApi, recoverRejectedOperation, assertDraftCurrent, draftStorageChanged } from "./api.ts";
+import {
+  ApiError, CtfApi, recoverRejectedOperation, assertDraftCurrent, draftStorageChanged,
+  type ProductCapabilities,
+} from "./api.ts";
 import { FacilitatorQuestions } from "./FacilitatorQuestions.tsx";
 import { CsvSkillPanel } from "./CsvSkillPanel.tsx";
 import { ImplementerSkillPanel } from "./ImplementerSkillPanel.tsx";
@@ -18,6 +21,7 @@ import {
   projectMessages,
   projectRuns,
   artifactRunId,
+  preferredArtifact,
   approved,
   canRework,
   isWaiting,
@@ -160,8 +164,12 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     [tourStep, setTourStep] = useState(0),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
-    [notice, setNotice] = useState("");
+    [notice, setNotice] = useState(""),
+    [capabilities, setCapabilities] = useState<ProductCapabilities>({
+      outputFormats: { md: true, docx: false },
+    });
   const [stageId, setStageId] = useState("understand"),
+    [stageChosen, setStageChosen] = useState(false),
     [documentId, setDocumentId] = useState(""),
     [artifactId, setArtifactId] = useState(""),
     [sideTab, setSideTab] = useState<"artifacts" | "team" | "usage">(
@@ -224,6 +232,20 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     else if (incoming.status !== "running" && study.active()?.mode === "wait")
       study.mode("active");
   }
+  useEffect(() => {
+    if (!api.available) return;
+    let active = true;
+    api.capabilities()
+      .then(value => {
+        if (active) setCapabilities(value);
+      })
+      .catch(() => {
+        if (active) setCapabilities({ outputFormats: { md: true, docx: false } });
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
   useEffect(() => {
     api.onMetric = (name, fields) => {
       const context = studyContext.current;
@@ -312,6 +334,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
       setActiveId(next.id);
       setView("onboard");
       setStageId(next.stages[0].id);
+      setStageChosen(false);
       setArtifactId("");
       setError("");
       setNotice("");
@@ -344,6 +367,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     setSample(false);
     setView(project.step === 4 ? "workspace" : "onboard");
     setStageId(project.run?.stageId || project.stages[0].id);
+    setStageChosen(false);
     setArtifactId("");
     setError("");
     setNotice("");
@@ -731,17 +755,25 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
   ]);
   const selectedStage = p?.stages.find((s) => s.id === stageId) || p?.stages[0];
   const artifacts = p ? projectArtifacts(p) : [];
-  const stageArtifacts = artifacts.filter((a) => a.stageId === selectedStage?.id);
+  const preferred = p && selectedStage && !stageChosen
+    ? preferredArtifact(p, selectedStage.id)
+    : undefined;
+  const displayStage = p?.stages.find((s) => s.id === preferred?.stageId) || selectedStage;
+  const stageArtifacts = artifacts.filter((a) => a.stageId === displayStage?.id);
   const documents = Array.from(
     new Map(stageArtifacts.map((a) => [a.documentId, a])).values(),
   );
   const activeDocument =
-    documents.find((d) => d.documentId === documentId) || documents[0];
+    documents.find((d) => d.documentId === documentId) ||
+    documents.find((d) => d.documentId === preferred?.documentId) ||
+    documents[0];
   const versions =
     stageArtifacts
       .filter((a) => a.documentId === activeDocument?.documentId)
       .sort((a, b) => b.version - a.version) || [];
-  const a = versions.find((a) => a.id === artifactId) || versions[0];
+  const a = versions.find((a) => a.id === artifactId) ||
+    versions.find((item) => item.id === preferred?.id) ||
+    versions[0];
   const skillTarget = !sample && p && a ? csvSkillTarget(p, a) : undefined;
   const isImplementer = Boolean(p?.team.includes(IMPLEMENTER_ROLE));
   const ResultSkillPanel = isImplementer ? ImplementerSkillPanel : CsvSkillPanel;
@@ -801,6 +833,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     if (i === 4) {
       setView("workspace");
       setStageId(run?.stageId || p.stages[0].id);
+      setStageChosen(false);
       setSideTab("artifacts");
       return;
     }
@@ -930,6 +963,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
               className={`nav-button stage-nav${active ? " active" : ""}${phaseApproved ? " done" : ""}`}
               onClick={() => {
                 setStageId(s.id);
+                setStageChosen(true);
                 setDocumentId("");
                 setArtifactId("");
                 setSideTab("artifacts");
@@ -1315,6 +1349,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                             setSample(true);
                             setView("workspace");
                             setStageId("options");
+                            setStageChosen(true);
                             setArtifactId("");
                             setSideTab("artifacts");
                             setError("");
@@ -1735,6 +1770,31 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           сервиса). Фактическое потребление покажем из CTF, когда
                           появятся подтверждённые данные.
                         </p>
+                        <div className="section-block">
+                          <p className="section-kicker">03 / ФОРМАТ ИТОГОВОГО РЕЗУЛЬТАТА</p>
+                          <h2 className="section-title">Что подготовить для скачивания</h2>
+                          <div className="actions" role="group" aria-label="Формат итогового результата">
+                            {(["md", "docx"] as const).map((format) => {
+                              const available = capabilities.outputFormats[format];
+                              return (
+                                <button
+                                  key={format}
+                                  type="button"
+                                  className={p.outputFormat === format ? "primary" : "secondary"}
+                                  aria-pressed={p.outputFormat === format}
+                                  disabled={block || !available}
+                                  title={!available ? "Формат недоступен в текущей конфигурации" : undefined}
+                                  onClick={() => patch({ outputFormat: format })}
+                                >
+                                  {format === "md" ? "Markdown" : format.toUpperCase()}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <p className="helper">
+                            Этапы сохраняются в Markdown. При выборе DOCX модель в runner вызовет фиксированный Node.js-инструмент, а backend проверит и сохранит оба файла итогового этапа.
+                          </p>
+                        </div>
                       </div>
                       <div className="confirm-bar">
                         <button
@@ -1757,6 +1817,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                             patch({ step: 4 });
                             setView("workspace");
                             setStageId(p.stages[0].id);
+                            setStageChosen(false);
                             setSideTab("artifacts");
                           }}
                         >
@@ -1960,8 +2021,10 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                         ) : null}
                         {run?.status === "failed" ? (
                           <div className="error-note">
-                            <p>Запуск завершился ошибкой. ID: {run.id}.</p>
-                            {run.retryAttemptId ? (
+                            <p>{run.errorCode?.startsWith("artifact_export_") || run.errorCode === "artifact_format_mismatch"
+                              ? "Markdown сохранён, но итоговый файл сформировать не удалось."
+                              : `Запуск завершился ошибкой. ID: ${run.id}.`}</p>
+                            {run.retryAttemptId && !run.errorCode?.startsWith("artifact_export_") && run.errorCode !== "artifact_format_mismatch" ? (
                               <button
                                 type="button"
                                 className="secondary small"
@@ -1983,7 +2046,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                               void perform("rework", {
                                 ...projectPayload(p),
                                 text: p.draftMessage.trim(),
-                                stageId: selectedStage?.id,
+                                stageId: a.stageId,
                                 parentRunId: run!.id,
                                 sourceArtifactId: a.id,
                                 documentId: a.documentId,
@@ -2103,10 +2166,18 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                         {sideTab === "artifacts" ? (
                           <>
                             <p className="section-kicker">РЕЗУЛЬТАТ ЭТАПА</p>
-                            <h2 className="section-title">{selectedStage?.title}</h2>
-                            <p className="muted">{selectedStage?.goal}</p>
-                            {a ? (
-                              <>
+                            <h2 className="section-title">{displayStage?.title}</h2>
+                            <p className="muted">{displayStage?.goal}</p>
+                            {a ? (() => {
+                              const exported = p.outputFormat === "md" ? undefined : a.exports?.find(e => e.requestedFormat === p.outputFormat && e.status === "ready" && e.formatVerified);
+                              const approvalBody = exported ? {
+                                artifactId: a.id,
+                                version: a.version,
+                                exportId: exported.id,
+                                outputFormat: exported.requestedFormat,
+                                sha256: exported.file!.sha256,
+                              } : { artifactId: a.id, version: a.version };
+                              return <>
                                 <div className="artifact-selects">
                                   <label className="field">
                                     <span className="field-label">Артефакт этапа</span>
@@ -2186,16 +2257,24 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                         Boolean(p.pending) ||
                                         approved(p, a) ||
                                         a.id !== versions[0]?.id ||
-                                        !a.saved
+                                        !a.saved ||
+                                        (p.outputFormat !== "md" && !exported)
                                       }
-                                      onClick={() =>
-                                        perform("approve", { artifactId: a.id, version: a.version }, a.id)
-                                      }
+                                      onClick={() => perform("approve", approvalBody, a.id)}
                                     >
                                       {approved(p, a) ? "Версия согласована" : "Согласовать результат"}
                                     </button>
                                   ) : null}
-                                  {a.file && !sample ? (
+                                  {exported?.file && !sample ? (
+                                    <a
+                                      className="primary"
+                                      href={exported.file.downloadUrl}
+                                      download={exported.file.name}
+                                    >
+                                      Скачать {exported.requestedFormat.toUpperCase()} · {bytes(exported.file.sizeBytes ?? 0)}
+                                    </a>
+                                  ) : null}
+                                  {a.file && !sample && (p.outputFormat === "md" || a.documentId !== a.stageId) ? (
                                     <a
                                       className="secondary"
                                       href={a.file.downloadUrl}
@@ -2207,23 +2286,25 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                         })
                                       }
                                     >
-                                      Скачать файл
+                                      Скачать {a.file.name}
                                       {a.file.sizeBytes !== null ? ` · ${bytes(a.file.sizeBytes)}` : ""}
                                     </a>
                                   ) : null}
-                                  <button
-                                    className="secondary"
-                                    hidden={!a.content && Boolean(a.file)}
-                                    onClick={() => {
-                                      downloadText(a);
-                                      track("text_download_handed", {
-                                        runId: artifactRunId(p, a.id),
-                                        artifactId: a.id,
-                                      });
-                                    }}
-                                  >
-                                    Скачать текст версии
-                                  </button>
+                                  {p.outputFormat === "md" ? (
+                                    <button
+                                      className="secondary"
+                                      hidden={!a.content && Boolean(a.file)}
+                                      onClick={() => {
+                                        downloadText(a);
+                                        track("text_download_handed", {
+                                          runId: artifactRunId(p, a.id),
+                                          artifactId: a.id,
+                                        });
+                                      }}
+                                    >
+                                      Скачать текст версии
+                                    </button>
+                                  ) : null}
                                   {!sample ? (
                                     <button
                                       className="secondary"
@@ -2248,8 +2329,8 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                     останется доступна.
                                   </p>
                                 ) : null}
-                              </>
-                            ) : (
+                              </>;
+                            })() : (
                               <div className="artifact-empty">
                                 <span aria-hidden>▤</span>
                                 <h3>Здесь появится артефакт этапа</h3>

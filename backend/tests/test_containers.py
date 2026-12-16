@@ -380,6 +380,42 @@ def test_materials_give_up_when_project_dir_never_appears(setup):
         asyncio.run(manager.write_files("p1", "materials", {"a.md": b"x"}, wait_seconds=0.6))
 
 
+def test_material_replacement_waits_until_runner_creates_project_dir(setup):
+    from types import SimpleNamespace
+
+    manager, _, docker = setup
+    asyncio.run(manager.ensure_running("p1"))
+    container = docker.containers.get("ct-p1")
+    attempts = []
+    original = container.exec_run
+
+    def exec_run(command):
+        attempts.append(command)
+        if len(attempts) < 3:
+            return SimpleNamespace(exit_code=1)
+        return original(command)
+
+    container.exec_run = exec_run
+    asyncio.run(manager.replace_materials("p1", {}, wait_seconds=2))
+
+    assert len(attempts) == 3
+    assert unpack(container.archives[-1][1]) == {}
+
+
+def test_material_replacement_gives_up_when_project_dir_never_appears(setup):
+    from types import SimpleNamespace
+
+    from backend.containers import ContainerError
+
+    manager, _, docker = setup
+    asyncio.run(manager.ensure_running("p1"))
+    container = docker.containers.get("ct-p1")
+    container.exec_run = lambda command: SimpleNamespace(exit_code=1)
+
+    with pytest.raises(ContainerError, match="runner_project_missing"):
+        asyncio.run(manager.replace_materials("p1", {}, wait_seconds=0.6))
+
+
 def test_reused_runner_replaces_only_managed_materials(setup):
     manager, _, docker = setup
     asyncio.run(manager.ensure_running("p1"))

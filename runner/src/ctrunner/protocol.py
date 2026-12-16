@@ -15,6 +15,15 @@ class ProtocolError(ValueError):
 
 @final
 @dataclass(frozen=True, slots=True)
+class OutputSpec:
+    format: str
+    canonical_path: str
+    export_path: str
+    generator: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
 class MessageCmd:
     id: str
     text: str
@@ -22,6 +31,7 @@ class MessageCmd:
     roles: tuple[str, ...] = ()
     stage: str | None = None
     input_files: tuple[str, ...] = ()  # пути относительно /workspace/project
+    output: OutputSpec | None = None
 
 
 @final
@@ -101,6 +111,24 @@ def _input_path(value: object) -> str:
     return value
 
 
+def _output(value: object) -> OutputSpec | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {
+        "format", "canonical_path", "export_path", "generator"
+    }:
+        raise ProtocolError("field 'output' must be an exact output specification")
+    if value.get("format") != "docx" or value.get("generator") != "coreteams-docx-node-v1":
+        raise ProtocolError("unsupported output format or generator")
+    canonical = _input_path(value.get("canonical_path"))
+    exported = _input_path(value.get("export_path"))
+    if not canonical.startswith("coreteams/") or not canonical.endswith(".md"):
+        raise ProtocolError("canonical output must be a coreteams/*.md path")
+    if exported != canonical.removesuffix(".md") + ".docx":
+        raise ProtocolError("DOCX path must share the canonical Markdown stem")
+    return OutputSpec("docx", canonical, exported, "coreteams-docx-node-v1")
+
+
 def _list_of(raw: Mapping[str, object], key: str, limit: int) -> list[object]:
     value = raw.get(key)
     if value is None:
@@ -119,6 +147,7 @@ def parse_message(command_id: str, raw: Mapping[str, object]) -> MessageCmd:
         tuple(_label(r, "roles") for r in _list_of(raw, "roles", MAX_ROLES)),
         None if stage is None else _label(stage, "stage"),
         tuple(_input_path(p) for p in _list_of(raw, "input_files", MAX_INPUT_FILES)),
+        _output(raw.get("output")),
     )
 
 

@@ -396,7 +396,13 @@ class ContainerManager:
                     raise ContainerError("runner_project_missing") from None
                 await asyncio.sleep(0.5)
 
-    async def replace_materials(self, project: str, files: Mapping[str, bytes]) -> None:
+    async def replace_materials(
+        self,
+        project: str,
+        files: Mapping[str, bytes],
+        *,
+        wait_seconds: float = MATERIALS_WAIT_SECONDS,
+    ) -> None:
         """Replace only the reserved managed materials directory, never artifacts."""
         if any(not name or name in {".", ".."} or "/" in name or "\\" in name for name in files):
             raise ContainerError("materials_invalid_path")
@@ -405,13 +411,18 @@ class ContainerManager:
             raise ContainerError("runner_container_missing")
         script = (
             "import pathlib,shutil; root=pathlib.Path('/workspace/project'); "
-            "assert not root.is_symlink(); p=root/'materials'; "
+            "assert root.is_dir() and not root.is_symlink(); p=root/'materials'; "
             "p.unlink() if p.is_symlink() else shutil.rmtree(p) if p.exists() else None"
         )
-        result = await asyncio.to_thread(container.exec_run, ["python", "-c", script])
-        if result.exit_code != 0:
-            raise ContainerError("materials_cleanup_failed")
-        await self.write_files(project, "materials", files)
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            result = await asyncio.to_thread(container.exec_run, ["python", "-c", script])
+            if result.exit_code == 0:
+                break
+            if time.monotonic() >= deadline:
+                raise ContainerError("runner_project_missing")
+            await asyncio.sleep(0.5)
+        await self.write_files(project, "materials", files, wait_seconds=wait_seconds)
 
     def list_containers(self) -> list[str]:
         containers = self.client.containers.list(all=True, filters={"label": f"{MANAGED_LABEL}=1"})

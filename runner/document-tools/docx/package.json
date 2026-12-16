@@ -1,0 +1,18 @@
+{
+  "name": "@coreteams/runner-docx",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "bin": {
+    "ctrunner-docx": "src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "docx": "9.16.2"
+  },
+  "engines": {
+    "node": ">=24 <25"
+  }
+}

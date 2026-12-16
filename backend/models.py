@@ -355,6 +355,16 @@ class Artifact(Base):
     )
 
     run: Mapped[Run] = relationship(back_populates="artifacts")
+    source_exports: Mapped[list[ArtifactExport]] = relationship(
+        back_populates="source_artifact",
+        foreign_keys="ArtifactExport.source_artifact_id",
+        cascade="all, delete-orphan",
+    )
+    binary_exports: Mapped[list[ArtifactExport]] = relationship(
+        back_populates="export_artifact",
+        foreign_keys="ArtifactExport.export_artifact_id",
+        cascade="all, delete-orphan",
+    )
 
 
 class ArtifactConfirmation(Base):
@@ -408,6 +418,71 @@ class ArtifactConfirmation(Base):
     )
 
     run: Mapped[Run] = relationship(back_populates="artifact_confirmations")
+
+
+class ArtifactExport(Base):
+    """Проверенный бинарный экспорт канонической Markdown-версии артефакта."""
+
+    __tablename__ = "artifact_exports"
+    __table_args__ = (
+        CheckConstraint(
+            "requested_format IN ('docx')",
+            name="ck_artifact_exports_requested_format",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'ready', 'failed')",
+            name="ck_artifact_exports_status",
+        ),
+        UniqueConstraint(
+            "source_artifact_id",
+            "requested_format",
+            name="uq_artifact_exports_source_format",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    source_artifact_id: Mapped[int] = mapped_column(
+        ForeignKey("artifacts.id", ondelete="CASCADE"),
+        index=True,
+    )
+    export_artifact_id: Mapped[int] = mapped_column(
+        ForeignKey("artifacts.id", ondelete="CASCADE"),
+        unique=True,
+        index=True,
+    )
+    product_run_id: Mapped[str] = mapped_column(
+        ForeignKey("product_runs.id", ondelete="CASCADE"),
+        index=True,
+    )
+    commit_sha: Mapped[str] = mapped_column(String(64))
+    generator: Mapped[str] = mapped_column(String(64))
+    source_sha256: Mapped[str] = mapped_column(String(64))
+    requested_format: Mapped[str] = mapped_column(String(10))
+    detected_format: Mapped[str | None] = mapped_column(String(10))
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    filename: Mapped[str | None] = mapped_column(String(255))
+    content_type: Mapped[str | None] = mapped_column(String(255))
+    sha256: Mapped[str | None] = mapped_column(String(64))
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    source_artifact: Mapped[Artifact] = relationship(
+        back_populates="source_exports",
+        foreign_keys=[source_artifact_id],
+    )
+    export_artifact: Mapped[Artifact] = relationship(
+        back_populates="binary_exports",
+        foreign_keys=[export_artifact_id],
+    )
 
 
 def empty_answers() -> list[list[str]]:
@@ -536,6 +611,7 @@ class ProductRun(Base):
     request_hash: Mapped[str] = mapped_column(String(64))
     # Server ProjectFile IDs selected for this chain; null preserves legacy all-files behavior.
     file_ids: Mapped[list[str] | None] = mapped_column(JSON)
+    output_format: Mapped[str] = mapped_column(String(10), default="md")
     stage_id: Mapped[str] = mapped_column(String(64))
     parent_run_id: Mapped[str | None] = mapped_column(String(36))
     source_artifact_id: Mapped[str | None] = mapped_column(String(64))
@@ -558,6 +634,11 @@ class ArtifactApproval(Base):
     product_run_id: Mapped[str] = mapped_column(ForeignKey("product_runs.id", ondelete="CASCADE"))
     artifact_id: Mapped[str] = mapped_column(String(64))
     version: Mapped[int] = mapped_column(Integer)
+    export_id: Mapped[str | None] = mapped_column(
+        ForeignKey("artifact_exports.id", ondelete="SET NULL"),
+    )
+    output_format: Mapped[str | None] = mapped_column(String(10))
+    export_sha256: Mapped[str | None] = mapped_column(String(64))
     client_request_id: Mapped[str] = mapped_column(String(64), unique=True)
     approved_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

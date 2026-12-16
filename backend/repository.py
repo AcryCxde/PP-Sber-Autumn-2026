@@ -88,6 +88,7 @@ class StagedArtifact:
     event: Event
     receipt: Mapping[str, object]
     confirmation_id: str
+    artifact_db_id: int
     created: bool
 
 
@@ -808,10 +809,17 @@ async def stage_runner_artifact(
         )
         if event is None:
             raise ValueError("Artifact confirmation is missing its source event")
+        existing_artifact = await session.scalar(select(Artifact).where(
+            Artifact.run_id == run_id,
+            Artifact.event_seq == existing_confirmation.source_event_seq,
+        ))
+        if existing_artifact is None:
+            raise ValueError("Artifact confirmation is missing its artifact snapshot")
         return StagedArtifact(
             event=event,
             receipt=MappingProxyType(dict(existing_confirmation.receipt)),
             confirmation_id=existing_confirmation.id,
+            artifact_db_id=existing_artifact.id,
             created=False,
         )
 
@@ -835,6 +843,8 @@ async def stage_runner_artifact(
         storage_key=stored.key if stored else None,
         sha256=stored.sha256 if stored else hashlib.sha256(source_bytes).hexdigest(),
         content_type=stored.content_type if stored else None,
+        git_path=path,
+        commit_sha=version_id,
     )
     receipt = {
         "artifact_id": artifact_id,
@@ -896,6 +906,7 @@ async def stage_runner_artifact(
         event=event,
         receipt=MappingProxyType(receipt),
         confirmation_id=confirmation.id,
+        artifact_db_id=artifact.id,
         created=True,
     )
 
