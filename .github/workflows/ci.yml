@@ -63,6 +63,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Build final images and preserve build stages
+        # Public images only. Ignore stale Docker Hub credentials on hosted runners.
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/public-docker
         run: bash tools/cicd/check-images.sh build images
       - name: Smoke exact final image IDs without external services
         run: bash tools/cicd/check-images.sh smoke images
@@ -114,6 +117,9 @@ jobs:
       - name: Install isolated schema test dependencies
         run: python -m pip install -r tools/cicd/requirements.txt '.[test]'
       - name: Cache the pinned disposable PostgreSQL fixture image
+        # Public images only. Ignore stale Docker Hub credentials on hosted runners.
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/public-docker
         run: docker pull postgres@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
       - name: Test schema contracts against owned PostgreSQL servers
         run: >-

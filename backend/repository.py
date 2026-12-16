@@ -1,5 +1,5 @@
 import hashlib
-from collections.abc import Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -409,6 +409,7 @@ async def accept_run(
     content: str,
     requested_context_mode: str = "resume",
     owner_id: str | None = None,
+    on_accept: Callable[[str], Awaitable[None]] | None = None,
 ) -> RunAcceptance:
     """owner_id: владелец нового диалога; существующий диалог и повтор запроса должны быть его."""
     try:
@@ -421,6 +422,8 @@ async def accept_run(
             owner_id=owner_id,
         )
         if not acceptance.idempotent_replay:
+            if on_accept is not None:
+                await on_accept(acceptance.run_id)
             await session.commit()
         return acceptance
     except IntegrityError:
@@ -745,9 +748,12 @@ async def append_event(
     session: AsyncSession,
     run_id: str,
     event_data: Mapping[str, Any],
+    *,
+    commit: bool = True,
 ) -> Event:
     event = await _append_event_in_transaction(session, run_id, event_data)
-    await session.commit()
+    if commit:
+        await session.commit()
     return event
 
 
@@ -1258,14 +1264,13 @@ async def finalize_artifact_confirmation_failure(
     return finalization.terminal_event
 
 
-async def reconcile_orphaned_runs(session: AsyncSession) -> list[Event]:
-    active_runs = list(
-        await session.scalars(
-            select(Run)
-            .where(Run.status.in_(ACTIVE_RUN_STATUSES))
-            .order_by(Run.id)
-        )
-    )
+async def reconcile_orphaned_runs(
+    session: AsyncSession, *, keep_run_ids: Collection[str] = (),
+) -> list[Event]:
+    statement = select(Run).where(Run.status.in_(ACTIVE_RUN_STATUSES)).order_by(Run.id)
+    if keep_run_ids:
+        statement = statement.where(Run.id.not_in(keep_run_ids))
+    active_runs = list(await session.scalars(statement))
     terminal_events: list[Event] = []
     for run in active_runs:
         # Delivery recovery remains independent: a saved file is not evidence

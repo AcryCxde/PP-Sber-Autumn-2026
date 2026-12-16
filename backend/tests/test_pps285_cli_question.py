@@ -1,11 +1,16 @@
 """The noninteractive CLI turns a scoped role frame into a real product question."""
 
 import json
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 
+from sqlalchemy import select
+
 from backend import main
+from backend.db import Database
+from backend.models import ProjectRun, Run
 from backend.product import CLI_QUESTION_MARKER
 from backend.tests.auth_helpers import sign_in
 from backend.tests.test_history_api import FakeProcess, claude_lines, make_app, write_tool_events
@@ -61,11 +66,24 @@ def test_noninteractive_cli_marker_opens_question_and_answer_completes_same_prod
             "text": ASK, "header": None, "options": [], "multi_select": False, "allow_custom": True,
         }]
         assert CLI_QUESTION_MARKER not in json.dumps(waiting)
-        answered = post(client, f"projects/{project_id}/runs/{run_id}/answers", {
-            "questionId": waiting["question"]["id"], "answers": {ASK: "Неизвестно"},
-        })
+        async def technical_ids():
+            async with app.state.database.session() as db:
+                return list(await db.scalars(
+                    select(Run.id).join(ProjectRun, ProjectRun.run_id == Run.id)
+                    .where(ProjectRun.product_run_id == run_id)
+                ))
+
+        ids = client.portal.call(technical_ids)
+        assert ids == [waiting["question"]["id"].split(":")[0]]
+        route = f"projects/{project_id}/runs/{run_id}/answers"
+        body = {"questionId": waiting["question"]["id"], "answers": {ASK: "Неизвестно"}}
+        key = str(uuid4())
+        answered = post(client, route, body, key)
         assert answered.status_code == 200 and answered.json()["id"] == run_id, answered.text
         done = wait_run(client, project_id, run_id)
+        assert post(client, route, body, key).status_code == 200
+        assert post(client, route, {**body, "answers": {ASK: "Да"}}, key).status_code == 409
+        assert client.portal.call(technical_ids) == ids
         assert done["id"] == run_id and done["status"] == "completed" and "question" not in done
         assert CLI_QUESTION_MARKER not in json.dumps(done)
         assert done["artifacts"][0]["content"] == "# Неизвестные\nЗапросить документ"
@@ -145,3 +163,30 @@ def test_implementer_cli_also_accepts_one_denied_native_question_without_model_r
         assert waiting["status"] == "waiting_for_input" and waiting["artifacts"] == []
         question = waiting["question"]["questions"][0]
         assert question["text"] == ASK and question["options"] == [{"label": "Неизвестно", "description": None}]
+
+
+def test_implementer_question_survives_restart(tmp_path, monkeypatch):
+    async def start(prompt, workspace, session=None, **kwargs):
+        if session is None:
+            return FakeProcess(claude_lines(frame(ASK)))
+        assert session == "session-1" and "Нет" in prompt
+        return FakeProcess(claude_lines("Готово"))
+
+    monkeypatch.setattr(main, "start_claude", start)
+    app = make_app(tmp_path)
+    with TestClient(app) as client:
+        sign_in(client)
+        cookies = dict(client.cookies)
+        pid, rid = begin(client)
+        question = wait_run(client, pid, rid)["question"]
+
+    restarted = main.create_app(Database(app.state.database.url), app.state.settings)
+    with TestClient(restarted, cookies=cookies) as client:
+        assert wait_run(client, pid, rid)["question"] == question
+        response = post(client, f"projects/{pid}/runs/{rid}/answers", {
+            "questionId": question["id"], "answers": {ASK: "Нет"},
+        })
+        assert response.status_code == 200
+        done = wait_run(client, pid, rid)
+        assert done["status"] == "completed"
+        assert [message["text"] for message in done["messages"]].count("Нет") == 1

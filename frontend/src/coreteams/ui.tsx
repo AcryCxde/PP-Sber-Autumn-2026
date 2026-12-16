@@ -64,6 +64,15 @@ export function Assistant({ children }: { children: ReactNode }) {
   );
 }
 
+export function Thinking({ label }: { label: string }) {
+  return (
+    <div className="thinking" role="status">
+      <span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span>
+      <span>{label}</span>
+    </div>
+  );
+}
+
 export function VideoDialog({ time = 0 }: { time?: number }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const requested = useRef(time);

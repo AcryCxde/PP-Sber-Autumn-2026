@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile, status
 from pydantic import BaseModel, Field
@@ -17,6 +18,8 @@ from backend.projects import (
     owned_project,
     project_detail,
     project_summary,
+    save_transition_answer,
+    save_cli_answer,
     scenarios_catalog,
     stage_runs,
 )
@@ -32,6 +35,19 @@ Feedback = Literal["", "yes", "partly", "no"]
 
 class ProjectCreate(BaseModel):
     example: bool = False
+
+
+class ProjectApproval(BaseModel):
+    run_id: str = Field(max_length=36)
+
+
+class TransitionAnswer(ProjectApproval):
+    answer: str = Field(max_length=3000)
+
+
+class CliAnswer(TransitionAnswer):
+    question_id: str = Field(max_length=36)
+    request_id: UUID
 
 
 class ProjectUpdate(BaseModel):
@@ -97,6 +113,23 @@ async def post_project(
 @router.get("/projects/{project_id}")
 async def get_project(project_id: str, session: SessionDependency, user: CurrentUser) -> dict[str, Any]:
     return await detail(session, await require_project(session, project_id, user))
+
+
+@router.post("/projects/{project_id}/cli-answer")
+async def post_cli_answer(
+    project_id: str, body: CliAnswer, session: SessionDependency, user: CurrentUser,
+) -> dict[str, Any]:
+    project = await require_project(session, project_id, user)
+    if user.ai_frozen:
+        raise HTTPException(status_code=409, detail="AI-доступ временно приостановлен.")
+    try:
+        await save_cli_answer(
+            session, project, run_id=body.run_id, question_id=body.question_id,
+            answer=body.answer, request_id=str(body.request_id),
+        )
+    except ProjectRunError as error:
+        raise conflict(error) from error
+    return await detail(session, project)
 
 
 @router.patch("/projects/{project_id}")
@@ -190,10 +223,24 @@ async def delete_file(
 
 
 @router.post("/projects/{project_id}/approve")
-async def approve_result(project_id: str, session: SessionDependency, user: CurrentUser) -> dict[str, Any]:
+async def approve_result(
+    project_id: str, session: SessionDependency, user: CurrentUser, body: ProjectApproval | None = None,
+) -> dict[str, Any]:
     project = await require_project(session, project_id, user)
     try:
-        await approve(session, project)
+        await approve(session, project, run_id=body.run_id if body else None)
+    except ProjectRunError as error:
+        raise conflict(error) from None
+    return await detail(session, await require_project(session, project_id, user))
+
+
+@router.post("/projects/{project_id}/transition-answer")
+async def post_transition_answer(
+    project_id: str, body: TransitionAnswer, session: SessionDependency, user: CurrentUser,
+) -> dict[str, Any]:
+    project = await require_project(session, project_id, user)
+    try:
+        await save_transition_answer(session, project, run_id=body.run_id, answer=body.answer)
     except ProjectRunError as error:
         raise conflict(error) from None
     return await detail(session, await require_project(session, project_id, user))

@@ -174,8 +174,156 @@
   to { transform: translateX(300%); }
 }
 
+.ct .thinking {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 20px 0;
+  color: var(--muted-ink);
+  font-size: 13px;
+}
+
+.ct .thinking-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 9px;
+  border-radius: 12px;
+  background: var(--tint-strong);
+  color: var(--purple);
+}
+
+.ct .thinking-dots i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: ct-thinking-dot 1.15s ease-in-out infinite;
+}
+
+.ct .thinking-dots i:nth-child(2) { animation-delay: 0.13s; }
+.ct .thinking-dots i:nth-child(3) { animation-delay: 0.26s; }
+
+@keyframes ct-thinking-dot {
+  0%, 60%, 100% { opacity: 0.45; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-3px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ct .thinking-dots i,
+  .ct .progress.ct-indeterminate span { animation: none; }
+}
+
 .ct .paper-body h3:first-child {
   margin-top: 0;
+}
+
+.ct .result-dock-space {
+  min-height: var(--result-dock-height, 48dvh);
+  margin-top: 20px;
+}
+
+.ct .result-dock {
+  --workspace-gutter: max(0px, (100% - 1600px) / 2);
+  position: fixed;
+  inset-block-end: 0;
+  inset-inline: calc(var(--workspace-gutter) + 205px) calc(var(--workspace-gutter) + 255px);
+  z-index: 2;
+  max-height: 48dvh;
+  overflow: auto;
+  padding: 12px 14px max(12px, env(safe-area-inset-bottom));
+  background: var(--paper-soft);
+  border: 1px solid var(--line);
+  border-radius: 12px 12px 0 0;
+  box-shadow: 0 -6px 20px rgb(34 22 58 / 9%);
+  scroll-padding: 12px;
+}
+
+.ct .result-dock .review-actions,
+.ct .result-dock .revision-box { margin-top: 0; padding: 12px 14px; }
+.ct .result-dock .review-actions .actions { margin-top: 8px; }
+.ct .result-dock .composer,
+.ct .result-dock .result-download { margin-top: 8px; }
+.ct .result-dock .composer label { margin-bottom: 4px; }
+.ct .result-dock .composer .helper { margin-block: 4px; }
+
+.ct .project-chat { margin-top: 20px; }
+
+.ct .project-message {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.ct .project-message-self { flex-direction: row-reverse; }
+
+.ct .project-message-avatar {
+  display: grid;
+  place-items: center;
+  flex: 0 0 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--tint-strong);
+  color: var(--purple);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.ct .project-message-bubble {
+  min-width: 0;
+  max-width: min(100% - 44px, 760px);
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 4px 14px 14px;
+  background: var(--paper);
+  overflow-wrap: anywhere;
+}
+
+.ct .project-message-self .project-message-bubble {
+  background: var(--tint);
+  border-radius: 14px 4px 14px 14px;
+}
+
+.ct .project-message-author {
+  display: block;
+  margin-bottom: 5px;
+  color: var(--purple);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.ct .project-message-bubble p { margin-block: 4px; }
+.ct .project-message-text { white-space: pre-wrap; }
+.ct .project-message-status { color: var(--muted-ink); font-size: 13px; }
+.ct .project-message-bubble .thinking { margin-block: 4px; }
+.ct .project-message-bubble .phase-callout { margin: 0; }
+.ct .project-message-bubble table { display: block; max-width: 100%; overflow-x: auto; }
+.ct .result-dock .project-message { margin: 0; }
+.ct .result-dock .project-message-bubble { flex: 1; }
+.ct .transition-question label { display: block; font-weight: 600; }
+.ct .transition-question textarea {
+  display: block;
+  width: 100%;
+  min-height: 56px;
+  max-height: 150px;
+  margin-top: 8px;
+  padding-block: 8px;
+}
+.ct .transition-question .actions { margin-top: 8px; flex-wrap: wrap; }
+
+@media (min-width: 1500px) {
+  .ct .result-dock { inset-inline: calc(var(--workspace-gutter) + 230px) calc(var(--workspace-gutter) + 280px); }
+}
+
+@media (max-width: 1100px) {
+  .ct .result-dock { inset-inline: 180px 0; }
+}
+
+@media (max-width: 740px) {
+  .ct .result-dock { inset-inline: 0; padding-inline: 8px; }
+  .ct .result-dock .review-actions .actions { flex-direction: row; flex-wrap: wrap; }
+  .ct .result-dock .review-actions .button { width: auto; }
 }
 
 .ct .paper-body pre {
