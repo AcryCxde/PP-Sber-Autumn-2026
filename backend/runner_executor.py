@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import logging
 import sqlite3
+import time
+import zipfile
 from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import uuid4
@@ -26,7 +29,7 @@ from backend.artifact_confirmations import reconcile_artifact_confirmations
 from backend.ai_access import AdmissionResult, AdmissionState
 from backend.harness_estimate import catch_up
 from backend.containers import ContainerError, ContainerManager
-from backend.models import Event, ProjectRun
+from backend.models import Artifact, ArtifactExport, Event, ProductRun, Project, ProjectRun
 from backend.projects import open_questions, previous_stage_answers, question_key
 from backend.materials import conversation_materials, materials_note
 from backend.public_events import PUBLIC_AGENT_ROLES, message_created_event, question_asked_event
@@ -86,6 +89,8 @@ async def run_via_runner(
     usage: dict[str, Any] = {}
     run_status, error_code = "failed", None
     transport_run: str | None = None
+    output_spec: dict[str, str] | None = None
+    saved_artifacts: dict[str, tuple[int, str, int, str]] = {}
     keep_transport_run = False
     terminal_error: BaseException | None = None
 
@@ -109,6 +114,7 @@ async def run_via_runner(
         if "sha256" in payload and actual_sha256 != payload["sha256"]:
             raise RunnerRunError("hash")
         content, _ = text_preview(data, app_state.settings.artifact_max_download_bytes)
+        is_output_export = output_spec is not None and payload["path"] == output_spec["export_path"]
         stored = None
         try:
             stored = await store_file(
@@ -120,6 +126,18 @@ async def run_via_runner(
                 raise RunnerRunError("storage") from error
         if stored is None and (content is None or "\x00" in content):
             raise RunnerRunError("encoding")
+        if is_output_export:
+            if stored is None:
+                raise RunnerRunError("storage")
+            try:
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    names = set(archive.namelist())
+                    if archive.testzip() is not None or not {
+                        "[Content_Types].xml", "word/document.xml", "docProps/core.xml"
+                    } <= names:
+                        raise ValueError
+            except (ValueError, zipfile.BadZipFile):
+                raise RunnerRunError("output_contract_failed") from None
 
         try:
             async with database.session() as session:
@@ -141,6 +159,9 @@ async def run_via_runner(
         except Exception as error:
             raise RunnerRunError("database") from error
 
+        saved_artifacts[payload["path"]] = (
+            staged.artifact_db_id, actual_sha256, actual_size, payload["commit_sha"],
+        )
         if staged.created:
             await deliver_event(staged.event)
         result = await reconcile_artifact_confirmations(
@@ -179,10 +200,44 @@ async def run_via_runner(
         if acceptance.context_mode == "reset":
             await manager.discard(project, reason="context_reset")
 
+        async with database.session() as session:
+            product = await session.scalar(
+                select(ProductRun)
+                .join(ProjectRun, ProjectRun.product_run_id == ProductRun.id)
+                .where(ProjectRun.run_id == run_id)
+            )
+            if product is not None and product.output_format == "docx":
+                if not app_state.settings.runner_docx_export_enabled:
+                    raise RunnerRunError("output_format_unavailable")
+                project_row = await session.get(Project, product.project_id)
+                stages = ((project_row.product if project_row else None) or {}).get("stages", [])
+                final_stage = stages[-1] if stages else None
+                if final_stage is not None and (
+                    product.parent_run_id is None or product.stage_id == final_stage["id"]
+                ):
+                    canonical = f"coreteams/{final_stage['id']}.md"
+                    output_spec = {
+                        "format": "docx",
+                        "canonical_path": canonical,
+                        "export_path": canonical.removesuffix(".md") + ".docx",
+                        "generator": "coreteams-docx-node-v1",
+                    }
         await manager.ensure_running(project, run_id=run_id)
+        if product is not None and product.output_format == "docx":
+            deadline = time.monotonic() + app_state.settings.runner_connect_timeout_seconds
+            while not manager.bridge.is_connected(project):
+                if time.monotonic() >= deadline:
+                    raise RunnerRunError("output_format_unavailable")
+                await asyncio.sleep(POLL_SECONDS)
+            if not manager.bridge.supports(project, "docx_export_v1"):
+                raise RunnerRunError("output_format_unavailable")
         materials = await conversation_materials(database, acceptance.conversation_id, run_id=acceptance.run_id)
         if materials is not None:
-            await manager.replace_materials(project, materials.files)
+            await manager.replace_materials(
+                project,
+                materials.files,
+                wait_seconds=app_state.settings.runner_connect_timeout_seconds,
+            )
         active = transport.active_run(project)
         async with database.session() as session:
             link = await session.get(ProjectRun, run_id)
@@ -226,8 +281,10 @@ async def run_via_runner(
                 # Хозяина у запуска нет (backend перезапускался): закрыть, иначе проект заблокирован.
                 transport.abandon(project, active["run_id"], "gateway_restarted")
             transport_run, after_seq = run_id, 0
-            transport.message(project, transport_run, run_id, content + materials_note(materials),
-                              backend_run_id=run_id)
+            transport.message(
+                project, transport_run, run_id, content + materials_note(materials),
+                output=output_spec, backend_run_id=run_id,
+            )
 
         # A linked backend attempt can start or continue a single physical runner run.
         # Save its association before relaying questions or artifacts.
@@ -322,6 +379,55 @@ async def run_via_runner(
                     break
             if not done:
                 await asyncio.sleep(POLL_SECONDS)
+        if run_status == "completed" and output_spec is not None and not keep_transport_run:
+            canonical = saved_artifacts.get(output_spec["canonical_path"])
+            exported = saved_artifacts.get(output_spec["export_path"])
+            if canonical is None or exported is None or canonical[3] != exported[3]:
+                raise RunnerRunError("output_contract_failed")
+            storage = getattr(app_state, "storage", None)
+            if storage is None:
+                raise RunnerRunError("storage")
+            async with database.session() as session:
+                exported_artifact = await session.get(Artifact, exported[0])
+                export_key = exported_artifact.storage_key if exported_artifact is not None else None
+            if not export_key:
+                raise RunnerRunError("storage")
+            try:
+                stored_export = await storage.get_bounded(
+                    export_key, app_state.settings.runner_docx_max_output_bytes
+                )
+            except StorageError as error:
+                raise RunnerRunError("storage") from error
+            if (
+                len(stored_export) != exported[2]
+                or hashlib.sha256(stored_export).hexdigest() != exported[1]
+            ):
+                raise RunnerRunError("output_contract_failed")
+            async with database.session() as session:
+                product = await session.scalar(
+                    select(ProductRun)
+                    .join(ProjectRun, ProjectRun.product_run_id == ProductRun.id)
+                    .where(ProjectRun.run_id == run_id)
+                )
+                if product is None:
+                    raise RunnerRunError("output_contract_failed")
+                relation = ArtifactExport(
+                    source_artifact_id=canonical[0],
+                    export_artifact_id=exported[0],
+                    product_run_id=product.id,
+                    commit_sha=canonical[3],
+                    generator=output_spec["generator"],
+                    source_sha256=canonical[1],
+                    requested_format="docx",
+                    detected_format="docx",
+                    status="ready",
+                    filename=output_spec["export_path"].rsplit("/", 1)[-1],
+                    content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    sha256=exported[1],
+                    size_bytes=exported[2],
+                )
+                session.add(relation)
+                await session.commit()
     except (RunnerRunError, ContainerError) as error:
         run_status, error_code = "failed", str(error)
     except TransportError as error:

@@ -91,6 +91,7 @@ def hello_message(
     return {
         "v": WIRE_VERSION, "type": "hello", "project_id": project_id,
         "runner_version": runner_version, "session_id": session_id, "last_seq": last_seq,
+        "capabilities": {"docx_export_v1": True},
     }  # fmt: skip
 
 
@@ -185,6 +186,13 @@ def command_to_raw(cmd: Command) -> dict[str, JsonValue]:
                 raw["stage"] = cmd.stage
             if cmd.input_files:
                 raw["input_files"] = list(cmd.input_files)
+            if cmd.output is not None:
+                raw["output"] = {
+                    "format": cmd.output.format,
+                    "canonical_path": cmd.output.canonical_path,
+                    "export_path": cmd.output.export_path,
+                    "generator": cmd.output.generator,
+                }
             return raw
         case ForkAnswerCmd():
             return {"id": cmd.id, "kind": "fork_answer", "fork_id": cmd.fork_id,
@@ -300,7 +308,10 @@ class GatewayClient:
                 project_id=self._project_id, runner_version=self._runner_version,
                 session_id=self._session_id, last_seq=self._last_seq(),
             )  # fmt: skip
-            hello["capabilities"] = {"harness_diagnostic_rejection_v1": True}
+            hello["capabilities"] = {
+                **hello["capabilities"],
+                "harness_diagnostic_rejection_v1": True,
+            }
             await ws.send(json.dumps(hello, ensure_ascii=False))
             async with asyncio.timeout(10):
                 welcome = json.loads(await ws.recv())
