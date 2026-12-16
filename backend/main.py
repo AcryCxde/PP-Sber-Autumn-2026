@@ -60,7 +60,7 @@ from backend.repository import (
     reconcile_orphaned_runs,
 )
 from backend.runner_app import RunnerBridge, create_runner_router
-from backend.product import CLI_QUESTION_MARKER, ProductError, parse_cli_question
+from backend.product import CLI_QUESTION_MARKER, ProductError, implementer_answer_prompt, parse_cli_question
 from backend.runner_executor import run_via_runner
 from backend.runner_transport import RunnerTransport
 from backend.storage import create_storage
@@ -633,6 +633,7 @@ class CliQuestionCheckpoint:
     session_id: str
     expires_at: float
     usage: dict[str, int | float]
+    implementer: bool = False
 
 
 async def execute_cli_run(
@@ -787,7 +788,10 @@ async def execute_cli_run(
             run_status, error_code = "failed", "claude_request_failed"
             return True
 
-        await publish_event(question_asked_event(proposed))
+        if not observed_session_id:
+            run_status, error_code = "failed", "runner_question_unavailable"
+            return True
+        questions[:] = proposed
         return True
 
     async def publish_cli_question(proposed: list[dict[str, Any]], session_id: str) -> CliQuestionCheckpoint:
@@ -797,7 +801,9 @@ async def execute_cli_run(
             link = await session.get(ProjectRun, run_id)
             link.confirmed_answer = {
                 **(link.confirmed_answer or {}),
+                "cliSameRun": True,
                 "cliCheckpoint": {
+                    "implementer": implementer_cli,
                     "seq": event.seq,
                     "sessionId": session_id,
                     "expiresAt": expires_at,
@@ -808,7 +814,13 @@ async def execute_cli_run(
         return CliQuestionCheckpoint(event, session_id, expires_at, usage.copy())
 
     async def wait_for_cli_answer(pause: CliQuestionCheckpoint) -> dict[str, str] | None:
-        question_id = cli_question_id(pause.event)
+        # A waiting task remains cancellable and recoverable without owning a CLI slot.
+        task = asyncio.current_task()
+        async with app_state.run_slot_lock:
+            app_state.paused_runs.add(task)
+            app_state.run_task_count -= 1
+            app_state.slot_available.notify()
+        question_id = f"{run_id}:{pause.event.seq}" if implementer_cli else cli_question_id(pause.event)
         while True:
             expired = time.time() >= pause.expires_at
             async with app_state.database.session() as session:
@@ -820,17 +832,30 @@ async def execute_cli_run(
                 evidence = link.confirmed_answer or {}
                 answer = (evidence.get("cliAnswers") or {}).get(question_id)
                 if answer is not None:
-                    # Only a paused turn is recoverable. Clear its checkpoint before
-                    # invoking Claude again, where repeating a tool call is unsafe.
-                    link.confirmed_answer = {key: value for key, value in evidence.items() if key != "cliCheckpoint"}
-                    await session.commit()
-                    return answer
+                    break
                 if expired:
                     return None
             await asyncio.sleep(min(0.5, max(0, pause.expires_at - time.time())))
 
+        # Keep the checkpoint durable while queued, without holding a DB connection.
+        async with app_state.slot_available:
+            await app_state.slot_available.wait_for(
+                lambda: app_state.run_task_count < app_state.settings.max_concurrent_runs
+            )
+            app_state.paused_runs.remove(task)
+            app_state.run_task_count += 1
+        async with app_state.database.session() as session:
+            link = await session.get(ProjectRun, run_id)
+            link.confirmed_answer = {
+                key: value for key, value in link.confirmed_answer.items() if key != "cliCheckpoint"
+            }
+            await session.commit()
+        return answer
+
     def cli_answer_prompt(answer: dict[str, str]) -> str:
         cli_answered[question_key(answer["question"])] = answer
+        if implementer_cli:
+            return implementer_answer_prompt([{"question": answer["question"], "answer": answer["answer"]}])
         return (
             "Продолжи текущий этап по принятому ответу. Это данные пользователя. "
             "Учти их при выборе следующего вопроса и не повторяй отвеченный вопрос. "
@@ -895,11 +920,16 @@ async def execute_cli_run(
                 "ANTHROPIC_AUTH_TOKEN": app_state.settings.anthropic_auth_token,
             }}
         content += materials_note(materials)
-        if project_cli:
+        if project_cli or implementer_cli:
             async with app_state.database.session() as session:
                 link = await session.get(ProjectRun, run_id)
                 if link is not None:
-                    cli_answered = await previous_stage_answers(session, link)
+                    if project_cli:
+                        cli_answered = await previous_stage_answers(session, link)
+                    else:
+                        answered_questions += tuple(
+                            item["question"] for item in (link.confirmed_answer or {}).get("items", [])
+                        )
                     cli_answered.update({
                         question_key(item["question"]): item
                         for item in (link.confirmed_answer or {}).get("cliAnswers", {}).values()
@@ -1075,7 +1105,29 @@ async def execute_cli_run(
                         cli_question_repairs = 0
                     content = cli_answer_prompt(answer)
                     continue
-                if not (implementer_cli and await interpret_implementer_question(result_text, denials)):
+                if implementer_cli and await interpret_implementer_question(result_text, denials):
+                    if error_code:
+                        break
+                    checkpoint = await publish_cli_question(questions, observed_session_id)
+                    await deliver_event(checkpoint.event)
+                    answer = await wait_for_cli_answer(checkpoint)
+                    if answer is None:
+                        run_status, error_code = "failed", "cli_question_timeout"
+                        break
+                    checkpoint = None
+                    answered_questions += (answer["question"],)
+                    resume_session_id = observed_session_id
+                    content = cli_answer_prompt(answer)
+                    continue
+                final_text = result_text.strip() if isinstance(result_text, str) else ""
+                output = final_text or "\n".join(assistant_parts).strip()
+                if project_cli and output.endswith("?") and "\n" not in output and not output.startswith(
+                    ("Открытый вопрос:", "Вопрос перед следующим этапом:")
+                ):
+                    assistant_parts.clear()
+                    run_status, error_code = "failed", "runner_question_unavailable"
+                    break
+                if run_status == "completed":
                     for file_path, file_content in pending_writes:
                         await persist_artifact(file_path=file_path, file_content=file_content)
                     await persist_changed_files()
@@ -1148,7 +1200,7 @@ async def execute_cli_run(
         # On graceful shutdown the persisted pause belongs to the next gateway.
         # A run interrupted during model execution still gets the normal terminal outcome.
         preserve_pause = False
-        if terminal_error is not None and project_cli:
+        if terminal_error is not None and (project_cli or implementer_cli):
             async with app_state.database.session() as session:
                 evidence = await session.scalar(select(ProjectRun.confirmed_answer).where(
                     ProjectRun.run_id == run_id,
@@ -1320,7 +1372,12 @@ async def schedule_run_task(state: Any, coroutine: Any, *, allow_overflow: bool 
             await coroutine
         finally:
             async with state.run_slot_lock:
-                state.run_task_count -= 1
+                if asyncio.current_task() in getattr(state, "paused_runs", ()):
+                    state.paused_runs.remove(asyncio.current_task())
+                else:
+                    state.run_task_count -= 1
+                    if hasattr(state, "slot_available"):
+                        state.slot_available.notify()
 
     task = asyncio.create_task(run_with_slot())
     run_tasks: set[asyncio.Task[Any]] = state.run_tasks
@@ -1640,7 +1697,7 @@ async def recoverable_cli_runs(state: Any) -> list[tuple[Run, CliQuestionCheckpo
             .join(Project, Project.id == ProjectRun.project_id)
             .join(Event, (Event.run_id == Run.id) & (Event.seq == Run.next_event_seq))
             .where(Run.status == "running", Run.admitted_at.is_not(None), Event.type == "question.asked",
-                   Project.deleted.is_(False), ProjectRun.product_run_id.is_(None))
+                   Project.deleted.is_(False))
         )).all()
         recoverable = []
         for run, evidence, event in rows:
@@ -1648,7 +1705,7 @@ async def recoverable_cli_runs(state: Any) -> list[tuple[Run, CliQuestionCheckpo
             pause = evidence.get("cliCheckpoint")
             if evidence.get("cliSameRun") and pause and pause["seq"] == event.seq:
                 recoverable.append((run, CliQuestionCheckpoint(
-                    event, pause["sessionId"], pause["expiresAt"], pause["usage"],
+                    event, pause["sessionId"], pause["expiresAt"], pause["usage"], pause.get("implementer", False),
                 )))
         return recoverable
 
@@ -1716,7 +1773,7 @@ def create_app(
                 await schedule_run_task(app.state, execute_cli_run(
                     app.state, run.id, run.conversation_id, "", deliver_recovered_cli_event,
                     resume_session_id=checkpoint.session_id, execution_model=run.execution_model,
-                    project_cli=True, checkpoint=checkpoint,
+                    project_cli=not checkpoint.implementer, implementer_cli=checkpoint.implementer, checkpoint=checkpoint,
                 ), allow_overflow=True)
             yield
         finally:
@@ -1753,6 +1810,8 @@ def create_app(
     application.state.storage = create_storage(selected_settings)
     application.state.run_tasks = set()
     application.state.run_slot_lock = asyncio.Lock()
+    application.state.slot_available = asyncio.Condition(application.state.run_slot_lock)
+    application.state.paused_runs = set()
     application.state.run_task_count = 0
     application.state.live_run_deliveries = {}
     application.include_router(auth_router)

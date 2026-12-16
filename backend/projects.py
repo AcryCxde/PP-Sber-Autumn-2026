@@ -227,7 +227,7 @@ def accepted_items(link: ProjectRun, run: Run) -> list[dict[str, str]]:
 async def previous_stage_answers(session: AsyncSession, link: ProjectRun) -> dict[str, dict[str, str]]:
     rows = (await session.execute(
         select(ProjectRun, Run).join(Run, Run.id == ProjectRun.run_id)
-        .where(ProjectRun.project_id == link.project_id, ProjectRun.stage == link.stage,
+        .where(ProjectRun.project_id == link.project_id, ProjectRun.stage <= link.stage,
                ProjectRun.run_id != link.run_id)
         .order_by(ProjectRun.created_at, ProjectRun.run_id)
     )).all()

@@ -1,5 +1,6 @@
 """Проекты CoreTeams: подготовка, этапы с версиями, материалы и изоляция владельца."""
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -442,3 +443,81 @@ def test_stage_result_is_last_message_not_interim_replies(tmp_path, monkeypatch)
         state = client.get(f"/api/projects/{project['id']}").json()
 
     assert [item["content"] for item in state["results"][0]] == ["# Карта проблем и концепция\nИтог"]
+
+
+def test_plain_cli_question_cannot_be_approved(tmp_path, monkeypatch):
+    async def start(*args, **kwargs):
+        return FakeProcess(claude_lines("Кто будет аудиторией пилота?"))
+
+    monkeypatch.setattr(main_module, "start_claude", start)
+    with TestClient(make_app(tmp_path)) as client:
+        sign_in(client)
+        pid = client.post("/api/projects", json={"example": False}).json()["id"]
+        events = run_project(client, project_command(pid, "facilitate", "Планируем пилот"))
+        assert events[-1]["type"] == "run.failed"
+        state = client.get(f"/api/projects/{pid}").json()
+        assert state["phase"] == "failed" and not state["results"][0]
+        assert client.post(f"/api/projects/{pid}/approve").status_code == 409
+
+
+def test_paused_projects_release_slots_and_reuse_answers_across_stages(tmp_path, monkeypatch):
+    app = make_app(tmp_path)
+    active = peak = 0
+    prompts = []
+
+    async def start(prompt, workspace, resume_session_id=None, **kwargs):
+        nonlocal active, peak
+        prompts.append(prompt)
+        if "Продолжи текущий этап" in prompt:
+            active += 1
+            peak = max(active, peak)
+            await asyncio.sleep(0.3)
+            active -= 1
+            return FakeProcess(claude_lines("# План пилота"))
+        lines = claude_lines("")
+        lines[1] = json.dumps({"type": "assistant", "message": {"content": [{
+            "type": "tool_use", "id": "ask", "name": "AskUserQuestion",
+            "input": {"questions": [{"question": "Кто будет аудиторией пилота?", "options": []}]},
+        }]}})
+        return FakeProcess(lines)
+
+    def wait_phase(path, phase):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            state = client.get(path).json()
+            if state["phase"] == phase:
+                return state
+            time.sleep(0.03)
+        pytest.fail(f"Expected {phase}, got {state['phase']}")
+
+    monkeypatch.setattr(main_module, "start_claude", start)
+    with TestClient(app) as client:
+        sign_in(client)
+        paused = {}
+        for _ in range(5):
+            pid = client.post("/api/projects", json={"example": False}).json()["id"]
+            path = f"/api/projects/{pid}"
+            with client.websocket_connect("/ws") as ws:
+                ws.send_json(project_command(pid, "facilitate", "Планируем пилот"))
+                accepted = ws.receive_json()
+                assert accepted["type"] == "run.accepted"
+            waiting = wait_phase(path, "waiting")
+            paused[path] = {
+                "run_id": accepted["run_id"], "question_id": waiting["question_id"],
+                "request_id": str(uuid4()), "answer": "Сотрудники компании",
+            }
+        for path, body in paused.items():
+            assert client.post(f"{path}/cli-answer", json=body).status_code == 200
+        for path, body in paused.items():
+            assert wait_phase(path, "review")["technical_run_id"] == body["run_id"]
+        assert 0 < peak <= app.state.settings.max_concurrent_runs
+        gate = client.get(path).json()["transition_gate"]
+        assert client.post(f"{path}/transition-answer", json={
+            "run_id": gate["run_id"], "answer": "Начать с пилота",
+        }).status_code == 200
+        assert client.post(f"{path}/approve", json={"run_id": gate["run_id"]}).json()["stage"] == 1
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json(project_command(pid))
+            assert ws.receive_json()["type"] == "run.accepted"
+        wait_phase(path, "review")
+        assert "Сотрудники компании" in prompts[-1]
