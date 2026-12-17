@@ -2,7 +2,19 @@
 # Backend: FastAPI + Claude Code CLI, который backend запускает подпроцессом.
 # Контекст сборки — корень репозитория (нужен pyproject.toml).
 
+# Delivery converter is pinned separately: Claude CLI keeps its original Node 20.
+FROM node:24.11.1-bookworm-slim AS docx
+WORKDIR /opt/coreteams-docx
+COPY runner/document-tools/docx/package.json runner/document-tools/docx/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+COPY runner/document-tools/docx/src ./src
+COPY runner/document-tools/docx/test ./test
+RUN npm test
+
 FROM node:20-bookworm-slim
+
+COPY --from=docx /usr/local/bin/node /opt/coreteams-docx/node
+COPY --from=docx /opt/coreteams-docx /opt/coreteams-docx
 
 # 2.1.112 — последняя версия, где CLI — cli.js под Node. С 2.1.113 npm ставит
 # нативный бинарник на Bun, а он требует SSE4.2, которого нет у CPU сервера (qemu64).

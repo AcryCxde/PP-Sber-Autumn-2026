@@ -6,6 +6,7 @@ import {
 import { FacilitatorQuestions } from "./FacilitatorQuestions.tsx";
 import { CsvSkillPanel } from "./CsvSkillPanel.tsx";
 import { ImplementerSkillPanel } from "./ImplementerSkillPanel.tsx";
+import { ResultDownload } from "./ResultDownload.tsx";
 import { csvSkillTarget } from "./csvSkill.ts";
 import {
   IDENTITY,
@@ -17,6 +18,10 @@ import {
   latest,
   mergeRun,
   mergeRework,
+  mergeExecution,
+  acceptFacilitatorPlan,
+  executionPayload,
+  FACILITATION_STAGE,
   projectArtifacts,
   projectMessages,
   projectRuns,
@@ -168,6 +173,8 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     [capabilities, setCapabilities] = useState<ProductCapabilities>({
       outputFormats: { md: true, docx: false },
     });
+  const [capabilityRequest, setCapabilityRequest] = useState(0);
+  const [loadingCapabilities, setLoadingCapabilities] = useState(api.available);
   const [stageId, setStageId] = useState("understand"),
     [stageChosen, setStageChosen] = useState(false),
     [documentId, setDocumentId] = useState(""),
@@ -240,12 +247,19 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
         if (active) setCapabilities(value);
       })
       .catch(() => {
-        if (active) setCapabilities({ outputFormats: { md: true, docx: false } });
+        // Keep any previously confirmed formats; retry is available at the result.
+      })
+      .finally(() => {
+        if (active) setLoadingCapabilities(false);
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [capabilityRequest]);
+  function retryCapabilities() {
+    setLoadingCapabilities(true);
+    setCapabilityRequest(previous => previous + 1);
+  }
   useEffect(() => {
     api.onMetric = (name, fields) => {
       const context = studyContext.current;
@@ -327,7 +341,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     }
   }
   function startProject() {
-    const next = newProject();
+    const next = { ...newProject(), ...(api.available ? { workflow: "facilitated" as const } : {}) };
     if (save([next, ...projectsRef.current])) {
       study.record("project_created", { projectId: next.id });
       setSample(false);
@@ -500,6 +514,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
       return;
     }
     next.pending = pending;
+    if (pending.action === "start" && next.workflow === "facilitated") next.step = 4;
     if (!update(next)) return;
     if (pending.action === "answer")
       track(
@@ -589,7 +604,15 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
       const withServer = { ...current, serverId: next.serverId, files: next.files };
       next = pending.action === "rework"
         ? mergeRework(withServer, result, pending.runId!, String(pending.body.sourceArtifactId))
-        : mergeRun(withServer, result);
+        : pending.action === "start" && typeof pending.body.facilitationRunId === "string"
+          ? mergeExecution(withServer, result, pending.body.facilitationRunId)
+          : mergeRun(withServer, result);
+      if (pending.action === "start" && next.workflow === "facilitated") {
+        next.step = 4;
+        setView("workspace");
+        setStageId(result.stageId);
+        setStageChosen(false);
+      }
       next.pending = undefined;
       next.draftMessage = "";
       next.answerDraft = undefined;
@@ -753,7 +776,14 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     poll,
     issue,
   ]);
-  const selectedStage = p?.stages.find((s) => s.id === stageId) || p?.stages[0];
+  const facilitated = p?.workflow === "facilitated";
+  const preparing = facilitated && (!run || run.facilitation === true);
+  const preparationRun = p && projectRuns(p).find(r => r.facilitation);
+  const planAccepted = Boolean(preparationRun && p?.acceptedFacilitationRunId === preparationRun.id);
+  const navigationStages = p ? (facilitated
+    ? [{ id: FACILITATION_STAGE, title: "Разбор с фасилитатором", goal: "Подготовить и согласовать план" }, ...p.stages]
+    : p.stages) : [];
+  const selectedStage = navigationStages.find((s) => s.id === stageId) || navigationStages[0];
   const artifacts = p ? projectArtifacts(p) : [];
   const preferred = p && selectedStage && !stageChosen
     ? preferredArtifact(p, selectedStage.id)
@@ -812,7 +842,9 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
       : Math.max(answeredCount, lastAnswered) + 1;
   const statusLine = sample
     ? "Учебный пример · CTF не запускался"
-    : run
+    : run?.facilitation
+      ? run.status === "completed" ? "План готов · исполнение не запущено" : `Подготовка · ${labels[run.status]}`
+      : run
       ? labels[run.status]
       : p?.step === 4
         ? "Работа ещё не запущена"
@@ -842,6 +874,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     setView("onboard");
   }
   function team() {
+    if (preparing && !planAccepted) return <p className="muted">Сначала дождитесь плана фасилитатора и примите его. Затем выберите роли для исполнения.</p>;
     return (
       <>
         <div className="team-list">
@@ -873,7 +906,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
         <p className="muted">
           {sample
             ? "Состав учебного примера. CTF не запускался."
-            : "Выбранные AI-роли — часть согласуемого плана. Их доступность и назначение должен подтвердить backend."}
+            : "Планируемые AI-роли выбраны пользователем. Назначение сервисом не подтверждено; события исполнения ниже показаны отдельно."}
         </p>
         {!sample ? (
           <div className="role-evidence">
@@ -888,7 +921,9 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                         ? "работа начата"
                         : e.type === "role.completed"
                           ? "работа завершена"
-                          : "сообщена ошибка"}
+                          : e.type === "role.finished"
+                            ? "Работа роли завершилась · исход не сообщён"
+                            : "сообщена ошибка"}
                       <small> · {new Date(e.at).toLocaleString("ru")}</small>
                     </li>
                   )),
@@ -943,7 +978,8 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     if (!p) return null;
     return (
       <nav className="nav-list" aria-label="Этапы работы">
-        {p.stages.map((s, i) => {
+        {navigationStages.map((s, i) => {
+          const preparation = facilitated && s.id === FACILITATION_STAGE;
           const result = latest(artifacts, s.id);
           const ids = new Set(
             artifacts.filter((a) => a.stageId === s.id).map((a) => a.documentId),
@@ -976,13 +1012,17 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
               <span className="nav-text">
                 <strong>{s.title}</strong>
                 <small>
-                  {result
+                  {preparation
+                    ? planAccepted ? "План принят" : preparationRun?.status === "completed" ? "План готов · ждёт принятия" : preparationRun ? labels[preparationRun.status] : "Не начат"
+                    : result
                     ? phaseApproved
                       ? "Последние версии согласованы"
-                      : `Артефактов: ${ids.size}`
-                    : run?.stageId === s.id
-                      ? labels[run.status]
-                      : "Планируется"}
+                      : result.saved ? `Сохранено · документов: ${ids.size}` : `Ожидает сохранения · документов: ${ids.size}`
+                    : facilitated && run?.status === "completed" && !run.facilitation
+                      ? "Нет сохранённого результата"
+                      : run?.stageId === s.id
+                        ? labels[run.status]
+                        : "Планируется"}
                 </small>
               </span>
             </button>
@@ -1011,15 +1051,15 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
           </button>
           {inProject && p ? (
             <div className="sidebar-group">
-              <p className="sidebar-caption">Подготовка проекта</p>
+              <p className="sidebar-caption">{facilitated ? "Задача и рабочее пространство" : "Подготовка проекта"}</p>
               <nav className="nav-list" aria-label="Подготовка проекта">
                 {NAV_STEPS.map((name, i) => {
-                  if (isImplementer && i === 1) return null;
+                  if ((facilitated && i !== 0 && i !== 4) || (!facilitated && isImplementer && i === 1)) return null;
                   const current =
                     i === 4 ? view === "workspace" : view === "onboard" && preparationStep === i;
                   const enabled =
                     i === 4 ? p.step === 4 : !prepLocked && i <= preparationStep;
-                  const done = i < preparationStep && !current;
+                  const done = !facilitated && i < preparationStep && !current;
                   return (
                     <button
                       key={name}
@@ -1042,6 +1082,14 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
             <div className="sidebar-group">
               <p className="sidebar-caption">Этапы работы</p>
               {stageNav()}
+              {facilitated && planAccepted && !preparing ? (
+                <button type="button" className="nav-button" onClick={() => setSideTab("team")}>
+                  <span className="nav-text">
+                    <strong>Команда проекта</strong>
+                    <small>{run?.roleEvents?.length ? "Есть события исполнения" : "Состав согласован · событий ролей пока нет"}</small>
+                  </span>
+                </button>
+              ) : null}
             </div>
           ) : null}
           {view === "workspace" && p ? (
@@ -1188,7 +1236,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
               ) : null}
             </div>
           ) : null}
-          <div className={`work-grid${onboarding ? " with-aside" : ""}`}>
+          <div className={`work-grid${onboarding && !facilitated ? " with-aside" : ""}`}>
             <main className="main-content" id="main">
               {view === "home" ? (
                 <div className="home-page">
@@ -1498,13 +1546,23 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                       <div className="form-actions">
                         <button
                           className="primary"
-                          disabled={block || !p.title.trim() || !p.goal.trim()}
-                          onClick={() => patch({ step: isImplementer ? 2 : 1 })}
+                          data-testid={facilitated ? "start-facilitation" : undefined}
+                          disabled={block || Boolean(p.pending) || !p.title.trim() || !p.goal.trim()}
+                          onClick={() => {
+                            if (!facilitated) { patch({ step: isImplementer ? 2 : 1 }); return; }
+                            try {
+                              // Open recovery controls even if delivery is interrupted.
+                              if (!update({ ...p, step: 4 })) return;
+                              setView("workspace");
+                              setStageId(FACILITATION_STAGE);
+                              void perform("start", { ...projectPayload(p), stageId: FACILITATION_STAGE, files: p.files });
+                            } catch (e) { setError(e instanceof Error ? e.message : "Проверьте вводные"); }
+                          }}
                         >
-                          {isImplementer ? "К выбору команды" : "К вопросам фасилитатора"}
+                          {facilitated ? "Обсудить с фасилитатором" : isImplementer ? "К выбору команды" : "К вопросам фасилитатора"}
                         </button>
                         <span className="notice-line">
-                          {isImplementer ? "После запуска фасилитатор уточнит недостающее по одному вопросу." : "Сроки, ограничения и детали уточним в диалоге."}
+                          {facilitated ? "Передадим вводные для подготовки плана. Исполнение начнётся только после вашего подтверждения. Если данных достаточно, дополнительных вопросов не будет." : isImplementer ? "После запуска фасилитатор уточнит недостающее по одному вопросу." : "Сроки, ограничения и детали уточним в диалоге."}
                         </span>
                       </div>
                     </div>
@@ -1863,8 +1921,8 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                         {sample
                           ? "Пример пути"
                           : run
-                            ? labels[run.status]
-                            : "Вводные, команда и план подготовлены. Работа ещё не запущена."}
+                            ? statusLine
+                            : facilitated ? "Вводные готовы к обсуждению. Команда ещё не исполняет задачу." : "Вводные, команда и план подготовлены. Работа ещё не запущена."}
                       </p>
                     </div>
                     <div className="actions">
@@ -1887,7 +1945,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                               try {
                                 void perform("start", {
                                   ...projectPayload(p),
-                                  stageId: p.stages[0].id,
+                                  stageId: facilitated ? FACILITATION_STAGE : p.stages[0].id,
                                   files: p.files,
                                 });
                               } catch (e) {
@@ -1897,7 +1955,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           >
                             {p.pending
                               ? "Повторить прежний запрос"
-                              : "Запустить работу команды"}
+                              : facilitated ? "Обсудить с фасилитатором" : "Запустить работу команды"}
                           </button>
                         </>
                       ) : null}
@@ -1942,7 +2000,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           </span>
                           <div>
                             <h2>Диалог с фасилитатором</h2>
-                            <small>Работа над задачей</small>
+                            <small>{preparing ? "Подготовка · до подтверждения команда не исполняет план" : "Работа над задачей"}</small>
                           </div>
                         </div>
                         <span className="status-pill">
@@ -1953,12 +2011,12 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                         {!run ? (
                           <div className="chat-message facilitator current">
                             <small>Ваш следующий шаг</small>
-                            <p>
+                            {facilitated ? <p>Нажмите «Обсудить с фасилитатором». Он разберёт вводные и задаст вопрос только при нехватке данных. Это подготовка, не исполнение плана.</p> : <p>
                               Контекст, материалы, команда и план собраны.{" "}
                               {api.available ? "Нажмите" : "После подключения CTF нажмите"}{" "}
                               «Запустить работу команды». Здесь появятся реальные
                               вопросы, объяснения и результаты.
-                            </p>
+                            </p>}
                             <p className="muted">
                               До запуска ничего не передаём сервису. Сейчас нет
                               выполненных артефактов или измеренного потребления.
@@ -1986,7 +2044,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           <FacilitatorQuestions
                             key={run.question.id}
                             group={run.question}
-                            sequential={isImplementer}
+                            sequential={facilitated || isImplementer}
                             draft={answerDraft}
                             disabled={block || sample || Boolean(p.pending) || !questionReady}
                             onChange={(answers) =>
@@ -1996,6 +2054,46 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                               void perform("answer", { questionId: run.question!.id, answers })
                             }
                           />
+                        ) : null}
+                        {preparationRun?.facilitatorPlan && (preparing || selectedStage?.id === FACILITATION_STAGE) ? (
+                          <section className="facilitator-plan" aria-label="План фасилитатора">
+                            <p className="section-kicker">ОСНОВА ПЛАНА · ПОДГОТОВКА</p>
+                            <h3>{planAccepted ? "Принятый план" : "План готов к согласованию"}</h3>
+                            <p>{preparationRun.facilitatorPlan.summary}</p>
+                            <h4>Что пока неизвестно</h4>
+                            {preparationRun.facilitatorPlan.unknowns.length ? <ul>
+                              {preparationRun.facilitatorPlan.unknowns.map((text, i) => <li key={i}>{text}</li>)}
+                            </ul> : <p>Фасилитатор не указал дополнительных неизвестных.</p>}
+                            <ol>{preparationRun.facilitatorPlan.stages.map(stage => <li key={stage.id}>
+                              <strong>{stage.title}</strong><p>{stage.goal}</p>
+                            </li>)}</ol>
+                            <p className="muted">Это согласуемый план, не готовый документ и не свидетельство работы ролей.</p>
+                            {preparing && !planAccepted ? <button className="primary" data-testid="accept-facilitator-plan"
+                              disabled={block || Boolean(p.pending)} onClick={() => {
+                                try { update(acceptFacilitatorPlan(p)); }
+                                catch (e) { setError(e instanceof Error ? e.message : "План не принят"); }
+                              }}>План подходит — выбрать команду</button> : null}
+                          </section>
+                        ) : null}
+                        {preparing && planAccepted ? (
+                          <section className="facilitator-team" aria-label="Выбор команды">
+                            <h3>Выберите AI-роли перед исполнением</h3>
+                            {isImplementer ? <p>Ответственный за реализацию — выбранная вами персона проекта.</p> : null}
+                            {ROLES.filter(role => role.id !== IMPLEMENTER_ROLE).map(role => <label className="question-option" key={role.id}>
+                              <input type="checkbox" name="selected-roles" value={role.id} checked={p.team.includes(role.id)}
+                                disabled={block || Boolean(p.pending)} onChange={e => patch({ team: e.target.checked
+                                  ? [...p.team, role.id] : p.team.filter(id => id !== role.id) })} />
+                              <span>{role.name}<small>{role.purpose}</small></span>
+                            </label>)}
+                            <label>Уточнение к составу команды<textarea rows={2} name="team-note" value={p.teamNote}
+                              disabled={block || Boolean(p.pending)} onChange={e => patch({ teamNote: e.target.value })} /></label>
+                            <p className="muted">Выбраны роли для запроса, не назначенные исполнители. Фактическую работу покажем только по событиям сервиса.</p>
+                            <button className="primary" data-testid="start-execution" disabled={block || Boolean(p.pending) || !p.team.length}
+                              onClick={() => {
+                                try { void perform("start", executionPayload(p)); }
+                                catch (e) { setError(e instanceof Error ? e.message : "Проверьте план и команду"); }
+                              }}>Подтвердить команду и запустить работу</button>
+                          </section>
                         ) : null}
                         {run?.progress ? (
                           <p className="note" role="status">
@@ -2037,7 +2135,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           </div>
                         ) : null}
                       </div>
-                      <form
+                      {!preparing ? <form
                         className="chat-composer"
                         onSubmit={(e) => {
                           e.preventDefault();
@@ -2101,7 +2199,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                             Доработать в новом запуске
                           </button>
                         </div>
-                      </form>
+                      </form> : null}
                     </section>
                     <aside className="results-pane surface">
                       <nav className="pane-tabs" aria-label="Панель проекта">
@@ -2177,6 +2275,9 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                 outputFormat: exported.requestedFormat,
                                 sha256: exported.file!.sha256,
                               } : { artifactId: a.id, version: a.version };
+                              const producingRun = artifactRunId(p, a.id);
+                              const canonical = a.documentId === a.stageId;
+                              const derived = !sample && facilitated && canonical;
                               return <>
                                 <div className="artifact-selects">
                                   <label className="field">
@@ -2265,7 +2366,18 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                       {approved(p, a) ? "Версия согласована" : "Согласовать результат"}
                                     </button>
                                   ) : null}
-                                  {exported?.file && !sample ? (
+                                  {derived && a.saved && a.file && p.serverId && producingRun ? (
+                                    <ResultDownload
+                                      key={`${p.serverId}/${producingRun}/${a.id}`}
+                                      api={api} projectId={p.serverId} runId={producingRun} artifactId={a.id}
+                                      formats={capabilities.downloadFormats ?? []}
+                                      loadingFormats={loadingCapabilities} retryFormats={retryCapabilities}
+                                      onDownload={() => track("file_download_handed", { runId: producingRun, artifactId: a.id })}
+                                    />
+                                  ) : derived && a.saved ? (
+                                    <p className="helper">Полный исходник версии недоступен для скачивания.</p>
+                                  ) : null}
+                                  {exported?.file && !sample && !derived ? (
                                     <a
                                       className="primary"
                                       href={exported.file.downloadUrl}
@@ -2274,7 +2386,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                       Скачать {exported.requestedFormat.toUpperCase()} · {bytes(exported.file.sizeBytes ?? 0)}
                                     </a>
                                   ) : null}
-                                  {a.file && !sample && (p.outputFormat === "md" || a.documentId !== a.stageId) ? (
+                                  {a.file && !sample && !derived && (p.outputFormat === "md" || !canonical) ? (
                                     <a
                                       className="secondary"
                                       href={a.file.downloadUrl}
@@ -2290,7 +2402,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                       {a.file.sizeBytes !== null ? ` · ${bytes(a.file.sizeBytes)}` : ""}
                                     </a>
                                   ) : null}
-                                  {p.outputFormat === "md" ? (
+                                  {p.outputFormat === "md" && !facilitated ? (
                                     <button
                                       className="secondary"
                                       hidden={!a.content && Boolean(a.file)}
@@ -2305,7 +2417,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                       Скачать текст версии
                                     </button>
                                   ) : null}
-                                  {!sample ? (
+                                  {!sample && !facilitated ? (
                                     <button
                                       className="secondary"
                                       disabled={block || !a.saved || !p.serverId || Boolean(p.pending)}
@@ -2315,7 +2427,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                     </button>
                                   ) : null}
                                 </div>
-                                {skillTarget ? (
+                                {skillTarget && (!facilitated || isImplementer) ? (
                                   <ResultSkillPanel
                                     key={`${skillTarget.projectId}/${skillTarget.runId}/${skillTarget.artifactId}/v${skillTarget.version}`}
                                     api={api} target={skillTarget} saved={a.saved} approved={approved(p, a)} hasFile={Boolean(a.file)}
@@ -2348,7 +2460,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                 </section>
               ) : null}
             </main>
-            {onboarding && p ? (
+            {onboarding && p && !facilitated ? (
               <aside className="aside" aria-label="Состояние работы">
                 <h3>Сейчас</h3>
                 <div className="aside-item">

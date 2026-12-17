@@ -2,6 +2,7 @@ import { parseRun, parseApproval, type Artifact, type OutputFormat, type Run, ty
 import type { EventName, Fields } from "./journey.ts";
 import { parseSkillReceipt, skillRoute, type SkillReceipt, type SkillRules, type SkillTarget } from "./csvSkill.ts";
 import { parseImplementerSkillReceipt, type ImplementerSkillReceipt } from "./implementerSkill.ts";
+import { parseDownloadFormats, type ResultFormat } from "./resultDownloads.ts";
 /** Fired on HTTP 401: the session cookie expired or was revoked; the sign-in gate listens. */
 export const UNAUTHORIZED_EVENT = "coreteams:unauthorized";
 export class ApiError extends Error {
@@ -12,14 +13,18 @@ const routingErrors = new Map([
   ["ai_models_unavailable", "Модели временно недоступны. Попробуйте позже."],
   ["output_format_unavailable", "Формат DOCX сейчас недоступен. Выберите Markdown."],
 ]);
-export type ProductCapabilities = { outputFormats: Record<OutputFormat, boolean> };
+export type ProductCapabilities = {
+  outputFormats: Record<OutputFormat, boolean>;
+  downloadFormats?: ResultFormat[];
+};
 export function parseCapabilities(value: unknown): ProductCapabilities {
   const formats = value && typeof value === "object" && "outputFormats" in value
     ? value.outputFormats : undefined;
   if (!formats || typeof formats !== "object" || !("md" in formats) || !("docx" in formats) ||
       typeof formats.md !== "boolean" || typeof formats.docx !== "boolean")
     throw new Error("Сервис вернул несовместимый список форматов");
-  return { outputFormats: { md: formats.md, docx: formats.docx } };
+  const downloadFormats = parseDownloadFormats(value);
+  return { outputFormats: { md: formats.md, docx: formats.docx }, ...(downloadFormats ? { downloadFormats } : {}) };
 }
 // Only explicit, non-ambiguous request rejections release the persisted operation.
 // In particular 409 may describe a previously applied idempotent request; refresh

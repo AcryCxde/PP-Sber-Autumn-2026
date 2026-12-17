@@ -19,5 +19,17 @@ backend/tests
 frontend
 web-product
 runner
+!runner
+runner/*
+!runner/document-tools
+runner/document-tools/*
+!runner/document-tools/docx
+runner/document-tools/docx/*
+!runner/document-tools/docx/package.json
+!runner/document-tools/docx/package-lock.json
+!runner/document-tools/docx/src
+!runner/document-tools/docx/src/**
+!runner/document-tools/docx/test
+!runner/document-tools/docx/test/**
 web-demo
 docs
