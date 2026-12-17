@@ -173,6 +173,8 @@ def _rules() -> list[str]:
         "«На чём основан этот вариант» и «Что остаётся гипотезой».",
         "Не выдавай предположения за проверенные факты. Пиши по-русски, конкретно для этого проекта.",
         "Если без ответа пользователя продолжать нельзя, задай ему вопрос и остановись.",
+        "Когда известны возможные ответы, предложи 2–4 разных варианта в options. "
+        "Если варианты совместимы, укажи multiSelect=true, иначе multiSelect=false.",
         "В конце ответь коротким сообщением: что сделано и что пользователю проверить.",
     ]
 
@@ -204,9 +206,9 @@ def implementer_rules(plan: dict[str, Any], *, cli_question_protocol: bool = Fal
     ]
     if cli_question_protocol:
         rules.append(
-            "В этом неинтерактивном CLI AskUserQuestion недоступен. Когда нужен вопрос (ровно один элемент questions), "
+            "В этом неинтерактивном CLI AskUserQuestion недоступен. Для открытого вопроса передай только question. Когда нужен вопрос (ровно один элемент questions), "
             "выведи ровно одну строку без Markdown, пояснений или вызова Write, затем остановись: "
-            f'{CLI_QUESTION_MARKER} {{"question":"Один вопрос пользователю?"}}'
+            f'{CLI_QUESTION_MARKER} {{"question":"Какие каналы нужны?","options":["Почта","Чат"],"multiSelect":true}}'
         )
     else:
         rules.append("Для вопроса используй AskUserQuestion (ровно один элемент questions), затем остановись.")
@@ -295,7 +297,7 @@ def answer_content(questions: list[dict[str, Any]], answers: dict[str, str]) -> 
     return "\n".join(f"{item['text']} — {answers[item['text']].strip()}" for item in questions)
 
 
-def parse_cli_question(output: str) -> str | None:
+def parse_cli_question(output: str) -> dict[str, Any] | None:
     """Accept only a single, exact role question frame from the CLI."""
     prefix = CLI_QUESTION_MARKER + " "
     candidate = output.strip()
@@ -305,10 +307,13 @@ def parse_cli_question(output: str) -> str | None:
         fields = json.loads(candidate[len(prefix):], object_pairs_hook=list)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(fields, list) or len(fields) != 1 or not isinstance(fields[0], tuple):
+    if not isinstance(fields, list) or not all(isinstance(pair, tuple) for pair in fields):
         return None
-    key, question = fields[0]
-    if key != "question" or not isinstance(question, str):
+    data = dict(fields)
+    if len(data) != len(fields) or data.keys() - {"question", "options", "multiSelect"}:
+        return None
+    question = data.get("question")
+    if not isinstance(question, str):
         return None
     question = question.strip()
     if (
@@ -318,7 +323,28 @@ def parse_cli_question(output: str) -> str | None:
         return None
     if any(unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in question):
         return None
-    return question
+    multi = data.get("multiSelect", False)
+    if not isinstance(multi, bool) or (multi and "options" not in data):
+        return None
+    options = []
+    if "options" in data:
+        labels = data["options"]
+        if not isinstance(labels, list) or not 2 <= len(labels) <= 8:
+            return None
+        seen = set()
+        for label in labels:
+            if not isinstance(label, str) or not 1 <= len(label.strip()) <= 200:
+                return None
+            if CLI_QUESTION_MARKER in label or "?" in label or any(
+                unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in label
+            ):
+                return None
+            key = " ".join(label.casefold().split())
+            if key in seen:
+                return None
+            seen.add(key)
+            options.append({"label": label.strip()})
+    return {"text": question, "options": options, "multi_select": multi}
 
 
 # --- Снимки Run --------------------------------------------------------------------------

@@ -836,7 +836,7 @@ function App({ user, onLogout }: AppProps) {
             <div className={`context-status ${contextState}`}>{contextLabel}</div>
           </div>
           <div className="header-actions">
-            {isReplaying ? <div className="run-status">Восстановление событий…</div> : isRunning && <div className="run-status">Claude выполняет запрос…</div>}
+            {isReplaying ? <div className="run-status">Восстановление событий…</div> : isRunning && <div className="run-status">Ассистент выполняет запрос…</div>}
             <button
               className="theme-toggle"
               type="button"
@@ -852,7 +852,7 @@ function App({ user, onLogout }: AppProps) {
         <main className="chat">
           <div className="chat-content">
             {events.length === 0 && !isHistoryLoading && (
-              <div className="empty-state"><div className="empty-mark">C</div><h2>Новый диалог</h2><p>Напишите запрос, чтобы начать работу с Claude Code.</p></div>
+              <div className="empty-state"><div className="empty-mark">C</div><h2>Новый диалог</h2><p>Напишите запрос, чтобы начать работу с ассистентом.</p></div>
             )}
 
             {events.length > 0 && (
@@ -861,7 +861,7 @@ function App({ user, onLogout }: AppProps) {
                 <div className="role-groups">
                   <div className="role-group">
                     <span className="role-label">Основная</span>
-                    <span className="role-badge primary">Claude Code</span>
+                    <span className="role-badge primary">Ассистент</span>
                   </div>
                 </div>
               </div>
@@ -869,7 +869,7 @@ function App({ user, onLogout }: AppProps) {
 
             {artifacts.length > 0 && (
               <div className="artifacts-panel">
-                <div className="panel-title">Файлы, созданные Claude</div>
+                <div className="panel-title">Файлы, созданные ассистентом</div>
                 <div className="artifact-list">
                   {artifacts.map((artifact) => (
                     <div key={`${artifact.run_id}:${artifact.seq}`} className="artifact-item">
@@ -898,23 +898,23 @@ function App({ user, onLogout }: AppProps) {
 
             {contextState === 'unavailable' && (
               <div className="context-warning">
-                <div><strong>Контекст Claude недоступен.</strong><span> Продолжение требует явного сброса сессии.</span></div>
+                <div><strong>Контекст недоступен.</strong><span> Продолжение требует явного сброса сессии.</span></div>
                 <button type="button" onClick={() => setResetContextOnNextRun(true)} disabled={isRunning}>Сбросить при следующем запросе</button>
               </div>
             )}
-            {resetContextOnNextRun && <div className="context-reset-pending">Следующий запрос начнёт новую Claude-сессию в этом чате.</div>}
+            {resetContextOnNextRun && <div className="context-reset-pending">Следующий запрос начнёт новую сессию в этом чате.</div>}
 
             {presentChatEvents(events).map((event, index) => {
               const key = typeof event.event_id === 'string' ? event.event_id : `${event.run_id ?? event.client_request_id ?? 'local'}-${event.seq ?? index}-${event.type}`;
 
               if (event.type === 'context.reset') {
-                return <div key={key} className="context-divider"><span>{String(event.content ?? 'Контекст Claude был сброшен')}</span></div>;
+                return <div key={key} className="context-divider"><span>{String(event.content ?? 'Контекст был сброшен')}</span></div>;
               }
               if (event.type === 'user_message') {
                 return <div key={key} className={`message-row user ${event.optimistic ? 'optimistic' : ''}`}><div className="message user-message"><div className="message-label">Вы</div><div className="message-content">{String(event.content ?? '')}</div></div></div>;
               }
               if (event.type === 'message.created') {
-                return <div key={key} className="message-row claude"><div className="message claude-message"><div className="message-label">Claude</div><div className="message-content">{event.content ?? ''}</div></div></div>;
+                return <div key={key} className="message-row claude"><div className="message claude-message"><div className="message-label">Ассистент</div><div className="message-content">{event.content ?? ''}</div></div></div>;
               }
               if (event.type === 'run.completed') {
                 return <div key={key} className="result-row"><div className="result-card"><div className="result-header">Запрос завершён</div></div></div>;
@@ -974,7 +974,7 @@ function App({ user, onLogout }: AppProps) {
             />
             <button type="button" onClick={sendPrompt} disabled={!prompt.trim() || isRunning || isReplaying || connectionStatus !== 'connected'} aria-label="Отправить запрос">↑</button>
           </div>
-          <div className="input-hint">Enter — отправить · Shift + Enter — новая строка · 📎 — документы до 5 МБ, Claude прочитает их из папки materials/</div>
+          <div className="input-hint">Enter — отправить · Shift + Enter — новая строка · 📎 — документы до 5 МБ, ассистент прочитает их из папки materials/</div>
         </div>
       </section>
     </div>

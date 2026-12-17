@@ -201,7 +201,7 @@ function Welcome({ project, go }: StepProps) {
         <li><span className="step-number">03</span><div><b>Согласуйте команду и план</b><p>Покажу, какие роли нужны, что они подготовят и как соединят выводы.</p></div></li>
       </ol>
       <button className="button primary" type="button" onClick={() => go('context')}>Рассказать о задаче <Icon name="arrow" /></button>
-      <p className="helper">Подготовка занимает около 3 минут. Claude начнёт работу только после вашего согласования плана.</p>
+      <p className="helper">Подготовка занимает около 3 минут. Ассистент начнёт работу только после вашего согласования плана.</p>
     </Flow>
   );
 }
@@ -347,7 +347,7 @@ function DiscussTeam({ project, onSave }: { project: Project; onSave: (text: str
           <span>Ваше уточнение</span>
           <textarea value={text} onChange={(event) => setText(event.target.value)} required maxLength={2000} />
         </label>
-        <p className="helper">Уточнение войдёт в задание Claude на каждом этапе. Карточки ролей ниже не меняются автоматически.</p>
+        <p className="helper">Уточнение войдёт в задание ассистенту на каждом этапе. Карточки ролей ниже не меняются автоматически.</p>
         <button type="submit" className="button primary">Сохранить уточнение</button>
       </form>
     </>
@@ -376,7 +376,7 @@ function TeamPlan({ project, update, go }: StepProps) {
       <details className="spacer-top">
         <summary>Откуда берутся роли, которых нет в CTF?</summary>
         <p>CTF предусматривает подключение готовых ролей, специализацию под предметную область и добавление новой роли с инструкциями, знаниями, памятью и проверками. Одного названия специалиста недостаточно.</p>
-        <p>Здесь команда предложена по выбранному направлению и ответам. Claude работает по этой схеме ролей в одном запуске; отдельные агенты во фреймворке не создаются.</p>
+        <p>Здесь команда предложена по выбранному направлению и ответам. Ассистент работает по этой схеме ролей в одном запуске; отдельные агенты во фреймворке не создаются.</p>
       </details>
       {project.team_feedback && <div className="notice spacer-top">Ваше уточнение к команде: {project.team_feedback}</div>}
       <div className="actions">
@@ -458,7 +458,7 @@ function PlanStep({ project, go, reload }: StepProps) {
       {guessed.length > 0 && <p className="helper">Требует проверки: {guessed.join('; ')}.</p>}
       <div className="cost-box">
         <div><b>{scenario.stages[0].time}</b><small>до первого результата</small></div>
-        <div><b>3 этапа</b><small>стоимость — по фактическим запускам Claude</small></div>
+        <div><b>3 этапа</b><small>стоимость — по фактическим запускам</small></div>
       </div>
       <p className="helper">Стоимость и время каждого запуска будут видны в рабочем пространстве. Пока вы проверяете результат или отвечаете на вопрос, команда не работает.</p>
       {project.team_feedback && <div className="notice">Уточнение к команде: {project.team_feedback}</div>}

@@ -221,7 +221,7 @@ export function exportMarkdown(
     );
   return [
     `# ${project.name}`,
-    `Результат CoreTeams · ${scenario.label}. Тексты подготовлены Claude по вашей задаче и материалам.`,
+    `Результат CoreTeams · ${scenario.label}. Тексты подготовлены ассистентом по вашей задаче и материалам.`,
     '## Контекст автора',
     project.problem,
     project.context,

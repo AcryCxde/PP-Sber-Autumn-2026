@@ -778,9 +778,9 @@ async def execute_cli_run(
         # A question turn is mutually exclusive with publication of drafts or protocol text.
         assistant_parts.clear()
         if marker_present:
-            framed = {parse_cli_question(value) for value in outputs}
-            text = next(iter(framed)) if len(framed) == 1 else None
-            proposed = [{"text": text, "options": []}] if text is not None else []
+            framed = [parse_cli_question(value) for value in outputs]
+            first = framed[0] if framed else None
+            proposed = [first] if first and all(item == first for item in framed) else []
         else:
             proposed = questions if len(questions) == 1 else []
 
