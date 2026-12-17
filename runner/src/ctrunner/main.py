@@ -264,6 +264,13 @@ async def run(cfg: RunnerConfig) -> int:
             return halt_on_corrupt_state(log, error)
         clear_stale_lock(cfg.project_dir)
 
+        async def independent_review(command, writer_session):
+            from ctrunner.review import execute_review  # noqa: PLC0415 — SDK review boundary
+
+            return await execute_review(
+                command.review_snapshot, command.trusted_agents[0], cfg.sdk_env(), writer_session
+            )
+
         def build_session(session_state: PersistedState) -> Session:
             session = Session(
                 log=log,
@@ -279,6 +286,7 @@ async def run(cfg: RunnerConfig) -> int:
                 project_dir=cfg.project_dir,
                 turn_kinds=partial(kinds_of_turn, events),
                 open_questions=partial(open_questions, events),
+                independent_review=independent_review,
             )
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, session.request_stop)
             live.session = session

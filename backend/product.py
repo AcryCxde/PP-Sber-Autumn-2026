@@ -463,6 +463,19 @@ class Chain:
             return "outcome_unknown"
         return "failed"
 
+    def research(self) -> ResearchSnapshot | None:
+        saved = next(((link.confirmed_answer or {}).get('research') for link, _ in self.links
+                      if (link.confirmed_answer or {}).get('research')), None)
+        return ResearchSnapshot.model_validate(saved) if saved is not None else None
+
+    def can_retry_research(self) -> bool:
+        if (not self.facilitation or self.facilitator_plan is None or self.product.workflow_input is None
+                or self.product.workflow_input.get('sourcePolicy') != 'public_allowed'
+                or sum(link.kind == 'retry' for link, _ in self.links) >= MAX_PREPARATION_RETRIES):
+            return False
+        research = self.research()
+        return research is not None and research.state in {'partial', 'blocked'} and bool(research.reasons)
+
     def snapshot(self) -> dict[str, Any]:
         messages: list[dict[str, Any]] = []
         for link, run in self.links:
@@ -544,13 +557,13 @@ class Chain:
             snapshot["facilitation"] = True
             if self.product.workflow_input is not None:
                 snapshot["workflowVersion"] = 2
-                research = next(((link.confirmed_answer or {}).get('research') for link, _ in self.links
-                                 if (link.confirmed_answer or {}).get('research')), None)
+                research = self.research()
                 if research is not None:
-                    value = ResearchSnapshot.model_validate(research)
-                    if value.state == 'running' and self.last is not None and self.last.status in TERMINAL_RUN_STATUSES:
-                        value = value.model_copy(update={'state': 'outcome_unknown'})
-                    snapshot['research'] = value.model_dump(exclude={'queryVersions'})
+                    if research.state == 'running' and self.last is not None and self.last.status in TERMINAL_RUN_STATUSES:
+                        research = research.model_copy(update={'state': 'outcome_unknown'})
+                    snapshot['research'] = research.model_dump(exclude={'queryVersions'})
+                if self.can_retry_research() and self.last is not None:
+                    snapshot['retryAttemptId'] = self.last.id
                 if self.preliminary_analysis is not None:
                     snapshot["preliminaryAnalysis"] = self.preliminary_analysis.model_dump()
                     snapshot["analysisId"] = (self.links[-1][0].confirmed_answer or {}).get("analysisId")
@@ -716,7 +729,7 @@ async def load_workspace(session: AsyncSession, project: Project) -> Workspace:
                 phase = chain.product.workflow_phase
                 if stage_id != chain.product.stage_id or document_id != stage_id:
                     continue
-                if phase in {"understand", "options"}:
+                if phase in {"understand", "options", "additional"}:
                     trusted = any(item.get("type") == "phase_completed" and item.get("runId") == chain.product.id
                                   and item.get("phase") == phase and item.get("artifactId") == f"a{artifact.id}"
                                   and item.get("sourceSha256") == artifact.sha256

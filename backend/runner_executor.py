@@ -26,32 +26,61 @@ from uuid import uuid4
 from sqlalchemy import select, update
 from sqlalchemy.exc import DBAPIError
 
-from backend.artifact_confirmations import reconcile_artifact_confirmations
 from backend.ai_access import AdmissionResult, AdmissionState
-from backend.harness_estimate import catch_up
+from backend.artifact_confirmations import reconcile_artifact_confirmations
 from backend.containers import ContainerError, ContainerManager
-from backend.models import Artifact, ArtifactExport, Event, ProductRun, Project, ProjectRun
-from backend.projects import open_questions, previous_stage_answers, question_key
-from backend.product_facilitation import FACILITATION_STAGE, parse_plan_frame, plan_snapshot
+from backend.harness_estimate import catch_up
+from backend.materials import conversation_materials, materials_note
+from backend.models import (
+    Artifact,
+    ArtifactExport,
+    Event,
+    ProductRun,
+    Project,
+    ProjectRun,
+)
 from backend.product import parse_cli_question
+from backend.product_facilitation import (
+    FACILITATION_STAGE,
+    parse_plan_frame,
+    plan_snapshot,
+)
 from backend.product_research import prepare_app_research
 from backend.product_team import observe_runtime_event
-from backend.workflow_review_runtime import accept_options, prepare_team, runtime_agent_refs, runner_team_observation, contribution_instruction
 from backend.product_workflow import (
-    AnalysisFailure, analysis_instruction, committed_preparation, complete_workflow_phase,
-    phase_instruction, planning_instruction, save_analysis, split_analysis, workflow_runtime_context,
+    AnalysisFailure,
+    analysis_instruction,
+    committed_preparation,
+    complete_workflow_phase,
+    phase_instruction,
+    planning_instruction,
+    save_analysis,
+    split_analysis,
+    workflow_runtime_context,
 )
-from backend.materials import conversation_materials, materials_note
-from backend.public_events import PUBLIC_AGENT_ROLES, message_created_event, question_asked_event
+from backend.projects import open_questions, previous_stage_answers, question_key
+from backend.public_events import (
+    PUBLIC_AGENT_ROLES,
+    message_created_event,
+    question_asked_event,
+)
 from backend.repository import (
     RunAcceptance,
-    stage_runner_artifact,
     append_event,
     finalize_run,
+    stage_runner_artifact,
 )
 from backend.runner_transport import RunnerTransport, TransportError
 from backend.storage import StorageError, store_file, text_preview
-
+from backend.workflow_review_runtime import (
+    accept_options,
+    accept_runner_review,
+    contribution_instruction,
+    prepare_team,
+    runner_review_snapshot,
+    runner_team_observation,
+    runtime_agent_refs,
+)
 
 logger = logging.getLogger(__name__)
 POLL_SECONDS = 0.25
@@ -150,6 +179,7 @@ async def run_via_runner(
     workflow_public_events: list[Event] = []
     trusted_agent_refs: list[dict[str, Any]] = []
     contributions = RunnerContributions(set())
+    review_evidence: tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None = None
 
     async def publish(event_data: dict[str, Any]) -> Event:
         async with database.session() as session:
@@ -236,6 +266,13 @@ async def run_via_runner(
                     if runtime_phase == "options":
                         await accept_options(session, run_id, contributions.returned)
                     await complete_workflow_phase(session, run_id, workflow_output or "")
+                    if review_evidence is not None:
+                        try:
+                            await accept_runner_review(session, run_id, *review_evidence)
+                        except (AnalysisFailure, ValueError):
+                            # Keep the immutable draft, never turn a failed review into readiness.
+                            await session.rollback()
+                            await complete_workflow_phase(session, run_id, workflow_output or '')
                 except AnalysisFailure:
                     await session.rollback()
                     final_status, final_error = "failed", "workflow_phase_invalid"
@@ -311,7 +348,7 @@ async def run_via_runner(
                     workflow_input = product.workflow_input if project_row.workflow_version == 2 else None
                     if project_row.workflow_version == 2 and workflow_input is None:
                         raise AnalysisFailure("Missing preparation input")
-            if product is not None and product.output_format == "docx" and runtime_phase not in {"understand", "options"}:
+            if product is not None and product.output_format == "docx" and runtime_phase not in {"understand", "options", "additional"}:
                 if not app_state.settings.runner_docx_export_enabled:
                     raise RunnerRunError("output_format_unavailable")
                 project_row = await session.get(Project, product.project_id)
@@ -335,7 +372,9 @@ async def run_via_runner(
                     raise RunnerRunError("runner_preparation_unavailable")
                 await asyncio.sleep(POLL_SECONDS)
             if (not manager.bridge.supports(project, "write_business_v1" if runtime_phase == "result" else "read_only_business_v1")
-                    or trusted_agent_refs and not manager.bridge.supports(project, "trusted_team_v1")):
+                    or trusted_agent_refs and not manager.bridge.supports(project, "trusted_team_v1")
+                    or any("domain" in ref for ref in trusted_agent_refs)
+                    and not manager.bridge.supports(project, "trusted_team_domains_v1")):
                 raise RunnerRunError("runner_preparation_unavailable")
             if runtime_phase == "result" and product is not None and product.output_format == "docx":
                 raise RunnerRunError("output_format_unavailable")
@@ -348,7 +387,7 @@ async def run_via_runner(
             if (not manager.bridge.supports(project, "read_only_preparation_v1")
                     or workflow_input is not None and not manager.bridge.supports(project, "separated_preparation_v1")):
                 raise RunnerRunError("runner_preparation_unavailable")
-        if product is not None and product.output_format == "docx" and runtime_phase not in {"understand", "options"}:
+        if product is not None and product.output_format == "docx" and runtime_phase not in {"understand", "options", "additional"}:
             deadline = time.monotonic() + app_state.settings.runner_connect_timeout_seconds
             while not manager.bridge.is_connected(project):
                 if time.monotonic() >= deadline:
@@ -656,6 +695,41 @@ async def run_via_runner(
                     break
             if not done:
                 await asyncio.sleep(POLL_SECONDS)
+        if (run_status == 'completed' and runtime_phase == 'result'
+                and manager.bridge.supports(project, 'independent_review_v1')):
+            prepared_review = await runner_review_snapshot(app_state, run_id)
+            if prepared_review is not None:
+                snapshot, reference, review_run = prepared_review
+                manager.relaying.discard(transport_run)
+                transport.message(project, review_run, review_run, 'Independent exact-version business review',
+                    backend_run_id=run_id, tool_policy='independent_review',
+                    trusted_agents=[reference], review_snapshot=snapshot)
+                transport_run = review_run
+                manager.relaying.add(review_run)
+                receipt = None
+                after_review = 0
+                review_done = False
+                try:
+                    async with asyncio.timeout(min(app_state.settings.cli_question_timeout_seconds, 200)):
+                        while not review_done:
+                            for event in transport.events(project, review_run, after_review):
+                                after_review = event['seq']
+                                if after_review > 512:
+                                    raise AnalysisFailure('Review event budget exceeded')
+                                if event['type'] == 'team.review':
+                                    if receipt is not None:
+                                        raise AnalysisFailure('Duplicate review proof')
+                                    receipt = event['payload']
+                                elif event['type'] in {'run.completed', 'run.failed', 'run.outcome_unknown'}:
+                                    review_done = True
+                                    if event['type'] == 'run.completed' and receipt is not None:
+                                        review_evidence = snapshot, reference, receipt
+                                    break
+                            if not review_done:
+                                await asyncio.sleep(POLL_SECONDS)
+                except (TimeoutError, AnalysisFailure):
+                    # The writer succeeded. Review failure leaves a downloadable unapproved draft.
+                    transport.abandon(project, review_run, 'independent_review_failed')
         if run_status == "completed" and output_spec is not None and not keep_transport_run:
             canonical = saved_artifacts.get(output_spec["canonical_path"])
             exported = saved_artifacts.get(output_spec["export_path"])

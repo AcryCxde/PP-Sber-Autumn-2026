@@ -1,12 +1,12 @@
 export type Comparison = {
   id: string; version: number; runId: string; criteria: string[];
   options: { id: string; title: string; summary: string; eligible: boolean; reason: string; tradeoffs: string[] }[];
-  recommendedOptionId: string; sourceIds: string[];
+  recommendedOptionId: string | null; sourceIds: string[];
 };
 export type Understanding = { id: string; runId: string; findings: string[]; assumptions: string[]; unknowns: string[]; sourceIds: string[] };
 export type WorkflowState = {
   workflowVersion: 2; revision: number;
-  phase: "preparation" | "plan_accepted" | "understanding_running" | "understanding_ready" | "options_running" | "awaiting_selection" | "awaiting_clarifications" | "result_running" | "result_ready" | "blocked";
+  phase: "preparation" | "plan_accepted" | "understanding_running" | "understanding_ready" | "options_running" | "awaiting_selection" | "awaiting_clarifications" | "result_running" | "result_ready" | "additional_running" | "additional_ready" | "blocked";
   nextAction: "accept_plan" | "start_work" | "wait" | "choose_option" | "confirm_clarifications" | "review_result" | "retry";
   analysisId: string | null; planVersion: string | null; preparationRunId: string | null;
   optionsVersion: number; selectedOptionId: string | null; clarificationVersion: number; activeRunId: string | null;
@@ -14,6 +14,9 @@ export type WorkflowState = {
   selection: { id: string; optionsVersion: number; optionId: string } | null;
   clarifications: { id: string; version: number; optionsVersion: number; optionId: string; text: string; withoutAdditional: boolean } | null;
   history: Record<string, unknown>[];
+  nextStageId?: string | null;
+  activeStage?: { id: string; title: string; goal: string } | null;
+  additionalResults?: { stageId: string; runId: string; artifactId: string; sourceSha256: string; markdown: string; sourceIds: string[] }[];
 };
 export type WorkflowAction =
   | { type: "accept_plan"; analysisId: string; preparationRunId: string; planVersion: string }
@@ -32,7 +35,7 @@ const count = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) 
 const texts = (v: unknown, min = 0, max = 64): v is string[] => Array.isArray(v) && v.length >= min && v.length <= max && v.every(text) && new Set(v).size === v.length;
 export function parseWorkflow(value: unknown): WorkflowState {
   if (!obj(value) || value.workflowVersion !== 2 || !count(value.revision) ||
-    !["preparation", "plan_accepted", "understanding_running", "understanding_ready", "options_running", "awaiting_selection", "awaiting_clarifications", "result_running", "result_ready", "blocked"].includes(String(value.phase)) ||
+    !["preparation", "plan_accepted", "understanding_running", "understanding_ready", "options_running", "awaiting_selection", "awaiting_clarifications", "result_running", "result_ready", "additional_running", "additional_ready", "blocked"].includes(String(value.phase)) ||
     !["accept_plan", "start_work", "wait", "choose_option", "confirm_clarifications", "review_result", "retry"].includes(String(value.nextAction)) ||
     !["analysisId", "planVersion", "preparationRunId", "selectedOptionId", "activeRunId"].every(key => nullableId(value[key])) ||
     !count(value.optionsVersion) || !count(value.clarificationVersion) || !Array.isArray(value.history) || !value.history.every(obj))
@@ -48,9 +51,10 @@ export function parseWorkflow(value: unknown): WorkflowState {
   if (value.comparison !== null) {
     const c = value.comparison;
     if (!obj(c) || !text(c.id) || !text(c.runId) || !count(c.version) || c.version < 1 || c.version !== value.optionsVersion ||
-      !texts(c.criteria, 1, 32) || !texts(c.sourceIds) || !text(c.recommendedOptionId) || !Array.isArray(c.options) || c.options.length < 1 || c.options.length > 12 ||
+      !texts(c.criteria, 1, 32) || !texts(c.sourceIds) || !nullableId(c.recommendedOptionId) || !Array.isArray(c.options) || c.options.length < 1 || c.options.length > 12 ||
       c.options.some(o => !obj(o) || !text(o.id) || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(o.id) || !text(o.title) || !text(o.summary) || typeof o.eligible !== "boolean" || !text(o.reason) || !texts(o.tradeoffs, 0, 32)) ||
-      new Set(c.options.map(o => o.id)).size !== c.options.length || !c.options.some(o => o.id === c.recommendedOptionId && o.eligible))
+      new Set(c.options.map(o => o.id)).size !== c.options.length || (c.recommendedOptionId === null
+        ? c.options.some(o => o.eligible) : !c.options.some(o => o.id === c.recommendedOptionId && o.eligible)))
       throw Error("Некорректное сравнение вариантов");
     comparison = { id: c.id, version: c.version, runId: c.runId, criteria: c.criteria, sourceIds: c.sourceIds,
       options: c.options.map(o => ({ id: o.id, title: o.title, summary: o.summary, eligible: o.eligible, reason: o.reason, tradeoffs: o.tradeoffs })), recommendedOptionId: c.recommendedOptionId };
@@ -64,7 +68,19 @@ export function parseWorkflow(value: unknown): WorkflowState {
     clarifications.optionId !== value.selectedOptionId || !selection || typeof clarifications.withoutAdditional !== "boolean" ||
     typeof clarifications.text !== "string" || clarifications.text.length > 4000 || (!clarifications.withoutAdditional && !text(clarifications.text))))
     throw Error("Уточнения не соответствуют выбранному варианту");
+  if (value.nextStageId !== undefined && !nullableId(value.nextStageId)) throw Error("Некорректный следующий этап");
+  const activeStage = value.activeStage;
+  if (activeStage !== undefined && activeStage !== null && (!obj(activeStage) || !text(activeStage.id) || !text(activeStage.title) || !text(activeStage.goal)))
+    throw Error("Некорректный текущий этап");
+  const additionalResults = value.additionalResults;
+  if (additionalResults !== undefined && (!Array.isArray(additionalResults) || additionalResults.some(item => !obj(item) ||
+    !text(item.stageId) || !text(item.runId) || !text(item.artifactId) || !/^[0-9a-f]{64}$/.test(String(item.sourceSha256)) ||
+    typeof item.markdown !== "string" || !item.markdown.trim() || item.markdown.length > 48000 || item.markdown.includes("CORETEAMS_") || !texts(item.sourceIds))))
+    throw Error("Некорректный результат дополнительного этапа");
   return { workflowVersion: 2, revision: value.revision, phase: value.phase as WorkflowState["phase"], nextAction: value.nextAction as WorkflowState["nextAction"],
+    ...(value.nextStageId !== undefined ? { nextStageId: value.nextStageId as WorkflowState["nextStageId"] } : {}),
+    ...(activeStage !== undefined ? { activeStage: activeStage as WorkflowState["activeStage"] } : {}),
+    ...(additionalResults !== undefined ? { additionalResults: additionalResults as WorkflowState["additionalResults"] } : {}),
     analysisId: value.analysisId as string | null, planVersion: value.planVersion as string | null, preparationRunId: value.preparationRunId as string | null,
     optionsVersion: value.optionsVersion, selectedOptionId: value.selectedOptionId as string | null, clarificationVersion: value.clarificationVersion,
     activeRunId: value.activeRunId as string | null, understanding, comparison,
@@ -111,5 +127,6 @@ export function parseWorkflowOperation(value: unknown): WorkflowOperation {
 export const workflowPhaseLabel: Record<WorkflowState["phase"], string> = {
   preparation: "Первичный разбор и план", plan_accepted: "План принят", understanding_running: "Разбираем задачу",
   understanding_ready: "Разбор задачи готов", options_running: "Сравниваем варианты", awaiting_selection: "Выберите вариант",
+  additional_running: "Выполняем дополнительный этап", additional_ready: "Этап готов — продолжите принятый план",
   awaiting_clarifications: "Подтвердите уточнения", result_running: "Готовим итоговый результат", result_ready: "Итоговый результат готов", blocked: "Работа остановлена — проверьте состояние",
 };

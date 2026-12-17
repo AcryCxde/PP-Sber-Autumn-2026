@@ -125,7 +125,8 @@ async def runtime_agent_refs(session: AsyncSession, run_id: str, names: set[str]
         return []
     pins = {(pin.agentId, pin.version, pin.definitionSha256) for pin in snapshot.agents}
     return [{"id": agent.id, "version": agent.version, "template": agent.template,
-             "runtimeName": agent.runtimeName, "definitionSha256": agent.definitionSha256}
+             "runtimeName": agent.runtimeName, "definitionSha256": agent.definitionSha256,
+             **({"domain": agent.domain} if agent.domain is not None else {})}
             for agent in team.agents if agent.runtimeName in names
             and (agent.id, agent.version, agent.definitionSha256) in pins]
 
@@ -206,6 +207,90 @@ async def apply_review(session: AsyncSession, run_id: str, evidence: ReviewEvide
     await session.flush()
     await record_result_review(session, run_id, evidence.artifact_id, evidence.version,
                                evidence.sha256, evidence.review, evidence.assignment_id)
+
+
+async def runner_review_snapshot(app_state: Any, run_id: str) -> tuple[dict[str, Any], dict[str, Any], str] | None:
+    """Reserve one review attempt before enqueueing any paid work; never retry implicitly."""
+    from backend.product import load_workspace
+    async with app_state.database.session() as session:
+        locked = await locked_product(session, run_id)
+        if locked is None:
+            return None
+        project, product = locked
+        if product.workflow_phase != 'result':
+            return None
+        link = await session.get(ProjectRun, run_id)
+        if (link.confirmed_answer or {}).get('independentReviewAttempt'):
+            return None
+        team = load_team(project)
+        reviewer = next((agent for agent in team.agents
+                         if agent.competenceKey == REVIEW_COMPETENCE.casefold()), None)
+        artifact = await session.scalar(select(Artifact).where(Artifact.run_id == run_id,
+            Artifact.path == f'coreteams/{product.stage_id}.md').order_by(Artifact.id.desc()).limit(1))
+        if (reviewer is None or artifact is None or artifact.truncated or not artifact.content
+                or not artifact.sha256 or hashlib.sha256(artifact.content.encode()).hexdigest() != artifact.sha256):
+            return None
+        context = json.dumps(product.workflow_input or {}, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        if any(len(text.encode()) > 64000 or len(text.splitlines()) > 1500 or '\x00' in text
+               for text in (artifact.content, context)):
+            return None
+        workspace = await load_workspace(session, project)
+        document = workspace.document(f'a{artifact.id}')
+        if document is None:
+            return None
+        definitions = await runtime_team_definitions(session, run_id)
+        if reviewer.runtimeName not in definitions:
+            return None
+        refs = await runtime_agent_refs(session, run_id, {reviewer.runtimeName})
+        if len(refs) != 1:
+            return None
+        snapshot = {'artifactId': f'a{artifact.id}', 'version': document.version,
+                    'source': artifact.content, 'context': context, 'sourceSha256': artifact.sha256,
+                    'contextSha256': hashlib.sha256(context.encode()).hexdigest()}
+        attempt = uuid5(NAMESPACE_URL, f'independent-review:{run_id}:{artifact.id}:{artifact.sha256}').hex
+        link.confirmed_answer = {**(link.confirmed_answer or {}), 'independentReviewAttempt': attempt}
+        await session.commit()
+        return snapshot, refs[0], attempt
+
+
+async def accept_runner_review(session: AsyncSession, run_id: str, snapshot: Mapping[str, Any],
+                               reference: Mapping[str, Any], receipt: Mapping[str, Any]) -> ReviewEvidence:
+    """Only a trusted isolated Runner proof can enter the existing approval transaction."""
+    if (any(receipt.get(key) != snapshot[key] for key in ('artifactId', 'version', 'sourceSha256', 'contextSha256'))
+            or receipt.get('agentName') != reference['runtimeName']):
+        raise AnalysisFailure('Review receipt does not match exact input')
+    review = ResultReview.model_validate(receipt.get('review'))
+    locked = await locked_product(session, run_id)
+    if locked is None:
+        raise AnalysisFailure('Review scope unavailable')
+    project, product = locked
+    context = json.dumps(product.workflow_input or {}, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    if hashlib.sha256(context.encode()).hexdigest() != snapshot['contextSha256']:
+        raise AnalysisFailure('Review context changed')
+    team = load_team(project)
+    agent = next((a for a in team.agents if a.id == reference['id'] and a.version == reference['version']
+                  and a.definitionSha256 == reference['definitionSha256']
+                  and a.competenceKey == REVIEW_COMPETENCE.casefold()), None)
+    if agent is None:
+        raise AnalysisFailure('Reviewer pin changed')
+    call_id = receipt['callId']
+    await observe_runtime_event(session, run_id, runner_team_observation({
+        'kind': 'inventory', 'runtimeId': receipt['runtimeId'], 'agents': [agent.runtimeName],
+        'callId': None, 'agentName': None}))
+    team = load_team(project)
+    assignment_id = uuid5(NAMESPACE_URL, f'review:{run_id}:{call_id}').hex
+    team = send_assignment(team, assignment_id=assignment_id, run_id=run_id,
+        stage_id=product.stage_id, agent_id=agent.id, agent_version=agent.version,
+        call_id=call_id, task_label='domain_review', expected_outcome='review', at=datetime.now(UTC))
+    project.team_state = team.model_dump(mode='json')
+    for kind in ('inventory', 'started', 'returned'):
+        payload = {'kind': kind, 'runtimeId': receipt['runtimeId'], 'agents': [agent.runtimeName],
+                   'callId': None if kind == 'inventory' else call_id,
+                   'agentName': None if kind == 'inventory' else agent.runtimeName}
+        await observe_runtime_event(session, run_id, runner_team_observation(payload))
+    evidence = ReviewEvidence(snapshot['artifactId'], snapshot['version'], snapshot['sourceSha256'], assignment_id, review)
+    await apply_review(session, run_id, evidence)
+    return evidence
 
 
 async def review_result(

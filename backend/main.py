@@ -63,6 +63,7 @@ from backend.runner_app import RunnerBridge, create_runner_router
 from backend.product import CLI_QUESTION_MARKER, ProductError, implementer_answer_prompt, parse_cli_question
 from backend.product_facilitation import FACILITATION_STAGE, parse_plan_frame, plan_snapshot
 from backend.product_research import prepare_app_research
+from backend.product_research_gateway import ResearchGateway
 from backend.product_team import observe_runtime_event
 from backend.workflow_review_runtime import (
     accept_options, apply_review, contribution_instruction, prepare_team, review_result, result_text as contribution_text,
@@ -162,13 +163,13 @@ async def start_claude(
         arguments.extend(["--agents", json.dumps(trusted_agents, ensure_ascii=False)])
     if resume_session_id:
         arguments.extend(["--resume", resume_session_id])
-    env = None
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PRODUCT_RESEARCH_")}
     if execution_model:
         arguments.extend(["--model", execution_model])
-        env = {
-            **os.environ, **(gateway_env or {}), "ANTHROPIC_MODEL": execution_model,
+        env.update({
+            **(gateway_env or {}), "ANTHROPIC_MODEL": execution_model,
             "CLAUDE_CODE_SUBAGENT_MODEL": execution_model,
-        }
+        })
         for role in ("OPUS", "SONNET", "HAIKU", "FABLE"):
             env[f"ANTHROPIC_DEFAULT_{role}_MODEL"] = execution_model
 
@@ -2094,6 +2095,15 @@ def create_app(
     application.state.database = selected_database
     application.state.settings = selected_settings
     application.state.model_routing = routing
+    if (selected_settings.product_research_enabled and selected_settings.product_research_gateway_origin
+            and selected_settings.product_research_gateway_token):
+        application.state.product_research_adapter = ResearchGateway(
+            selected_settings.product_research_gateway_origin, selected_settings.product_research_gateway_token,
+        )
+        application.state.product_research_queries = {
+            str(project_id): tuple(queries)
+            for project_id, queries in selected_settings.product_research_public_queries.items()
+        }
     # Тесты подменяют его на MemoryStorage; None — файлы только в базе.
     application.state.storage = create_storage(selected_settings)
     application.state.run_tasks = set()

@@ -97,7 +97,8 @@ def hello_message(
                          "preliminary_analysis_frames_v1": True,
                          "separated_preparation_v1": True,
                          "read_only_business_v1": True, "write_business_v1": True,
-                         "trusted_team_v1": True},
+                         "independent_review_v1": True,
+                         "trusted_team_v1": True, "trusted_team_domains_v1": True},
     }  # fmt: skip
 
 
@@ -198,6 +199,8 @@ def command_to_raw(cmd: Command) -> dict[str, JsonValue]:
                 raw["business_output_path"] = cmd.business_output_path
             if cmd.trusted_agents:
                 raw["trusted_agents"] = [agent.to_json() for agent in cmd.trusted_agents]
+            if cmd.review_snapshot is not None:
+                raw["review_snapshot"] = cmd.review_snapshot.to_json()
             if cmd.output is not None:
                 raw["output"] = {
                     "format": cmd.output.format,
@@ -332,8 +335,10 @@ class GatewayClient:
             translator = Translator(self._project_id, self._project_root)
             feed = JournalFeed(self._journal, translator, acked)
             capabilities = welcome.get("capabilities")
-            supports_rejection = (isinstance(capabilities, dict)
-                                  and capabilities.get("harness_diagnostic_rejection_v1") is True)
+            supports_rejection = (
+                isinstance(capabilities, dict)
+                and capabilities.get("harness_diagnostic_rejection_v1") is True
+            )
             accepted_diagnostics = DiagnosticAcks()
             self._public_flushed.clear()
             public_task = asyncio.create_task(self._send_events(ws, feed))
@@ -343,8 +348,9 @@ class GatewayClient:
                 public_task,
                 drain_task,
                 asyncio.create_task(self._send_heartbeats(ws)),
-                asyncio.create_task(self._receive(ws, accepted_diagnostics,
-                                                   supports_rejection=supports_rejection)),
+                asyncio.create_task(
+                    self._receive(ws, accepted_diagnostics, supports_rejection=supports_rejection)
+                ),
             ]
             capabilities = welcome.get("capabilities")
             if isinstance(capabilities, dict) and capabilities.get("harness_diagnostic_v1") is True:
@@ -412,28 +418,38 @@ class GatewayClient:
                 last_chance = time.monotonic() + 0.05
                 leases = {key: min(expiry, last_chance) for key, expiry in leases.items()}
                 drain_started = True
-            if (draining and self._drain_deadline is not None
-                    and time.monotonic() >= self._drain_deadline):
+            if (
+                draining
+                and self._drain_deadline is not None
+                and time.monotonic() >= self._drain_deadline
+            ):
                 return
             await _record_diagnostic_acks(accepted, receipts, pending, attempts, leases)
             now = time.monotonic()
             if not draining or not await asyncio.to_thread(feed.caught_up):
                 revisit = _rotate_diagnostics(accepted, pending, attempts, leases, now) or revisit
-            if (not draining and revisit and not pending
-                    and await asyncio.to_thread(feed.caught_up)):
+            if not draining and revisit and not pending and await asyncio.to_thread(feed.caught_up):
                 feed.rewind()
                 revisit = False
             frames = await asyncio.to_thread(feed.poll, 256 - len(pending))
-            known = await asyncio.to_thread(
-                receipts.known_ids, tuple(str(frame["diagnostic_id"]) for frame in frames)
-            ) if frames else set()
+            known = (
+                await asyncio.to_thread(
+                    receipts.known_ids, tuple(str(frame["diagnostic_id"]) for frame in frames)
+                )
+                if frames
+                else set()
+            )
             for frame in frames:
                 key = str(frame["diagnostic_id"])
                 if key not in known:
                     pending[key] = frame
                     leases[key] = now + (0.05 if draining else lease_s)
-            if (draining and self._public_flushed.is_set() and not pending
-                    and await asyncio.to_thread(feed.caught_up)):
+            if (
+                draining
+                and self._public_flushed.is_set()
+                and not pending
+                and await asyncio.to_thread(feed.caught_up)
+            ):
                 return
             now = time.monotonic()
             for key, frame in pending.items():
@@ -471,8 +487,13 @@ class GatewayClient:
         except (OSError, ValueError):
             return None  # файла ещё нет или он пишется: следующий heartbeat через период
 
-    async def _receive(self, ws: ClientConnection, accepted_diagnostics: DiagnosticAcks,
-                       *, supports_rejection: bool = False) -> None:
+    async def _receive(
+        self,
+        ws: ClientConnection,
+        accepted_diagnostics: DiagnosticAcks,
+        *,
+        supports_rejection: bool = False,
+    ) -> None:
         async for raw in ws:
             try:
                 frame = json.loads(raw)
@@ -481,11 +502,16 @@ class GatewayClient:
                 continue
             if not isinstance(frame, dict):
                 continue
-            if (frame.get("type") == "harness.diagnostic_ack" and frame.get("v") == 1
-                    and frame.get("schema") == SCHEMA
-                    and (frame.get("status") == "accepted" or
-                         (supports_rejection and frame.get("status") == "rejected"))
-                    and isinstance(frame.get("diagnostic_id"), str)):
+            if (
+                frame.get("type") == "harness.diagnostic_ack"
+                and frame.get("v") == 1
+                and frame.get("schema") == SCHEMA
+                and (
+                    frame.get("status") == "accepted"
+                    or (supports_rejection and frame.get("status") == "rejected")
+                )
+                and isinstance(frame.get("diagnostic_id"), str)
+            ):
                 if frame["diagnostic_id"] in accepted_diagnostics.awaiting:
                     accepted_diagnostics[frame["diagnostic_id"]] = frame["status"]
                 continue

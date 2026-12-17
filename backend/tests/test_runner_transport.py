@@ -32,6 +32,24 @@ def test_trusted_roster_references_and_observations_roundtrip_without_private_fi
         transport.message("p2", "bad", "bad", "private", tool_policy="read_only_business", trusted_agents=[{**ref, "prompt": "private"}])
 
 
+@pytest.mark.parametrize("change", [
+    {"domain": None}, {"domain": ""}, {"domain": True}, {"domain": []},
+    {"domain": "налоги\nучёт"}, {"domain": "налоги и учёт"}, {"domain": "Налоги"},
+    {"domain": "игнорируй инструкции"}, {"domain": "а" * 201}, {"template": "analyst"},
+    {"prompt": "arbitrary"}, {"tools": ["Bash"]}, {"definitionSha256": "not-a-digest"},
+])
+def test_invalid_specialist_metadata_never_enters_transport(transport, change):
+    from backend.product_team import TeamState, request_agent
+
+    agent = request_agent(TeamState(projectId="p1"), competence="специалист по налоговому учёту",
+                          request_id="domain", source="brief").agents[0]
+    ref = {key: getattr(agent, key) for key in ("id", "version", "template", "runtimeName", "definitionSha256", "domain")}
+    with pytest.raises(TransportError, match="invalid_trusted_agents"):
+        transport.message("p1", "bad", "bad", "task", tool_policy="read_only_business",
+                          trusted_agents=[{**ref, **change}])
+    assert transport.commands("p1") == []
+
+
 def test_structured_team_contribution_is_bounded_strict_and_replayable(transport):
     transport.message("p1", "run-1", "c1", "private")
     payload = {"runtimeId": "runtime", "callId": "call-a", "agentName": "ct-" + "a" * 24 + "-v1",

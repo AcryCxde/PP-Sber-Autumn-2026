@@ -481,7 +481,9 @@ export function parseRun(v: unknown): Run {
       throw new Error("Затраты без валюты");
   }
   if (v.errorCode !== undefined && !nonempty(v.errorCode)) throw new Error("Некорректный код ошибки запуска");
-  if (v.retryAttemptId !== undefined && (v.status !== "failed" || !nonempty(v.retryAttemptId)))
+  const retryResearch = v.status === "completed" && v.workflowVersion === 2 && v.facilitation === true &&
+    Boolean(facilitatorPlan) && research && ["partial", "blocked"].includes(research.state) && research.reasons.length > 0;
+  if (v.retryAttemptId !== undefined && ((v.status !== "failed" && !retryResearch) || !nonempty(v.retryAttemptId)))
     throw new Error("Некорректная попытка повтора");
   if (v.retryCount !== undefined && (!Number.isSafeInteger(v.retryCount) || Number(v.retryCount) < 1))
     throw new Error("Некорректное число повторов");
@@ -563,7 +565,7 @@ export function mergeRun(p: Project, run: Run): Project {
       (run.status === "waiting_for_input" && Boolean(run.question)) ||
       confirmationPending(run) ||
       (run.status === "outcome_unknown" && run.errorCode === "artifact_confirmation_failed"));
-  const retryTransition = p.run?.status === "failed" && Boolean(p.run.retryAttemptId) &&
+  const retryTransition = p.run && ["failed", "completed"].includes(p.run.status) && Boolean(p.run.retryAttemptId) &&
     run.revision > p.run.revision && (run.retryCount ?? 0) > (p.run.retryCount ?? 0);
   const terminalChange = confirmationCorrection || retryTransition;
   if (isTerminal(p.run) && !terminalChange && (run.status !== p.run!.status || run.revision !== p.run!.revision))

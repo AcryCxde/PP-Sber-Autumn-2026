@@ -176,6 +176,8 @@ async def test_start_claude_allows_file_edits_without_unsafe_bypass(monkeypatch,
         return ProcessStub()
 
     monkeypatch.setattr(main_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setenv("PRODUCT_RESEARCH_GATEWAY_TOKEN", "test-token-must-not-reach-child")
+    monkeypatch.setenv("PRODUCT_RESEARCH_PUBLIC_QUERIES", "test-query-must-not-reach-child")
 
     await main_module.start_claude(
         "Create a file",
@@ -200,6 +202,9 @@ async def test_start_claude_allows_file_edits_without_unsafe_bypass(monkeypatch,
     assert arguments[arguments.index("--resume") + 1] == "session-1"
     assert captured["options"]["cwd"] == "/isolated/workspace"
     assert captured["options"]["stderr"] == main_module.subprocess.PIPE
+    child_env = captured["options"]["env"]
+    assert child_env is not None
+    assert not any(key.upper().startswith("PRODUCT_RESEARCH_") for key in child_env)
     assert stdin.content == "Create a file"
     assert stdin.closed is True
 

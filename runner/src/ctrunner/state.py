@@ -64,6 +64,8 @@ def _cmd_json(cmd: MessageCmd) -> dict[str, JsonValue]:
         doc["business_output_path"] = cmd.business_output_path
     if cmd.trusted_agents:
         doc["trusted_agents"] = [agent.to_json() for agent in cmd.trusted_agents]
+    if cmd.review_snapshot is not None:
+        doc["review_snapshot"] = cmd.review_snapshot.to_json()
     if cmd.output is not None:
         doc["output"] = {
             "format": cmd.output.format,

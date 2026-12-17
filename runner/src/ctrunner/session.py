@@ -17,7 +17,7 @@ import sys
 import time
 import traceback
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, Protocol, assert_never, final
@@ -140,6 +140,8 @@ class Session:
         heartbeat_s: float = 10.0,
         project_dir: Path | None = None,
         resolve: Callable[[Path], Path] = _realpath,
+        independent_review: Callable[[MessageCmd, str | None], Awaitable[dict[str, JsonValue]]]
+        | None = None,
     ) -> None:
         self._log = log
         self._redactor = redactor
@@ -172,6 +174,7 @@ class Session:
         self._fatal: BaseException | None = None
         self._fatal_set = asyncio.Event()
         self._client_agents = self.initial_agents()
+        self._independent_review = independent_review
 
     def initial_agents(self) -> tuple[TrustedAgent, ...]:
         """Roster for the first pending command, fixed until an explicit idle boundary."""
@@ -180,7 +183,9 @@ class Session:
             if self._saved.open_turn
             else next(iter(self._saved.queue), None)
         )
-        return () if command is None else command.trusted_agents
+        return (
+            () if command is None or command.review_snapshot is not None else command.trusted_agents
+        )
 
     def reconfiguration_state(self) -> PersistedState:
         return self._snapshot()
@@ -295,6 +300,12 @@ class Session:
             case GiveUp(turn_id=turn_id):
                 # Падение между событиями и записью state повторит этот путь: журнал не удваивается.
                 if EventKind.TURN_FAILED not in self._turn_kinds(turn_id):
+                    if (
+                        self._saved.open_turn is not None
+                        and self._saved.open_turn.cmd.review_snapshot is not None
+                        and EventKind.TURN_STARTED not in self._turn_kinds(turn_id)
+                    ):
+                        self._log.append(EventKind.TURN_STARTED, turn_id, {})
                     self._log.append(EventKind.TURN_INTERRUPTED, turn_id, {})
                     self._log.append(EventKind.TURN_FAILED, turn_id, {"reason": "resume_limit"})
                 self._state = Halted(self._state.queue)
@@ -307,6 +318,8 @@ class Session:
     async def _read(self, client: SdkClient) -> Exit:
         async for msg in client.receive_messages():
             self._touch()
+            if isinstance(self._state, Working) and self._state.cmd.review_snapshot is not None:
+                continue  # writer events do not belong to the isolated review turn
             payload = normalize(msg)
             if payload is not None:
                 self._log.append(EventKind.SDK, self._turn_id(), payload)
@@ -359,6 +372,13 @@ class Session:
         for effect in effects:
             match effect:
                 case SendPrompt(turn_id=turn_id, text=text):
+                    if (
+                        isinstance(self._state, Working)
+                        and self._state.cmd.review_snapshot is not None
+                    ):
+                        await self._review(turn_id)
+                        await self._start_queued(client)
+                        continue
                     self._ensure_client_roster()
                     self._touch()
                     self._save()  # открытый ход durable до query
@@ -376,6 +396,26 @@ class Session:
                     await self._start_queued(client)
                 case _:
                     assert_never(effect)
+
+    async def _review(self, turn_id: str) -> None:
+        if not isinstance(self._state, Working):
+            raise RuntimeError("review requires active command")
+        command = self._state.cmd
+        self._save()  # paid attempt durable before the isolated query
+        self._log.append(EventKind.TURN_STARTED, turn_id, {})
+        try:
+            if self._independent_review is None:
+                raise ValueError("independent reviewer unavailable")
+            receipt = await self._independent_review(command, self._session_id)
+        except (ValueError, OSError, TimeoutError):
+            self._log.append(EventKind.TURN_FAILED, turn_id, {"reason": "result_error"})
+        else:
+            self._log.append(EventKind.REVIEW_COMPLETED, turn_id, receipt)
+            self._log.append(EventKind.TURN_COMPLETED, turn_id, {})
+        if not isinstance(self._state, Working):
+            raise RuntimeError("review state changed unexpectedly")
+        self._state = Idle(self._state.queue)
+        self._save()
 
     def _started(self, prompt: str) -> dict[str, JsonValue]:
         # `SendPrompt` рождается вместе с `Working`: команда хода уже в состоянии.

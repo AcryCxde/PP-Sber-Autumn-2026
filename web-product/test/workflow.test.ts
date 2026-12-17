@@ -42,6 +42,34 @@ test("workflow comparison requires explicit eligible selection, never auto-selec
     { comparison: { ...state().comparison!, options: [state().comparison!.options[0], state().comparison!.options[0]] } }])
     assert.throws(() => parseWorkflow({ ...state(), ...change }));
 });
+test("additional stage cursor, exact result and current assignment survive project reload", () => {
+  const additional = { ...state(), phase: "additional_running" as const, nextAction: "wait" as const,
+    nextStageId: "verify", activeStage: { id: "verify", title: "Проверка", goal: "Проверить ограничения" },
+    additionalResults: [{ stageId: "first", runId: "extra-1", artifactId: "a8", sourceSha256: "f".repeat(64),
+      markdown: "# Самостоятельный результат\n\nПроверены ограничения.", sourceIds: [] }] };
+  assert.deepEqual(parseWorkflow(additional), additional);
+  const p = { ...project(), workflowVersion: 2 as const, persona: "decision_owner" as const,
+    sourcePolicy: "materials_only" as const, workflowState: additional };
+  assert.deepEqual(domain.readProjects(JSON.stringify({ version: 3, projects: [p] }))[0].workflowState, additional);
+  const ready = parseWorkflow({ ...additional, phase: "additional_ready", nextAction: "start_work", activeStage: null });
+  assert.equal(workflowActionBody(ready, { type: "start_work", planVersion: ready.planVersion! }).type, "start_work");
+  for (const change of [{ activeStage: { id: "verify", title: "", goal: "Проверить" } },
+    { additionalResults: [{ ...additional.additionalResults[0], markdown: "CORETEAMS_RESULT {}" }] },
+    { nextStageId: "" }]) assert.throws(() => parseWorkflow({ ...additional, ...change }));
+});
+
+test("a comparison with no viable option allows changing requirements but not selection", () => {
+  const current = state();
+  const comparison = current.comparison!;
+  const excluded = { ...comparison, options: comparison.options.map(option => ({ ...option, eligible: false })), recommendedOptionId: null };
+  const parsed = parseWorkflow({ ...current, comparison: excluded });
+  assert.equal(parsed.comparison?.recommendedOptionId, null);
+  assert.throws(() => workflowActionBody(parsed, { type: "choose_option", optionsVersion: 1, optionId: "A" }));
+  assert.equal(workflowActionBody(parsed, { type: "revise_requirements", optionsVersion: 1, text: "Можно без выгрузки" }).type, "revise_requirements");
+  assert.throws(() => parseWorkflow({ ...current, comparison: { ...comparison, recommendedOptionId: null } }));
+  assert.throws(() => parseWorkflow({ ...current, comparison: { ...excluded, recommendedOptionId: "A" } }));
+});
+
 test("workflow state and exact pending action survive reload; stale states do not overwrite choices", async () => {
   const p = { ...project(), workflowVersion: 2 as const, persona: "decision_owner" as const, sourcePolicy: "materials_only" as const,
     workflowState: state(), workflowPending: { id: "op-1", body: workflowActionBody(state(), { type: "choose_option", optionsVersion: 1, optionId: "B" }) } };
@@ -133,6 +161,18 @@ test("independent review metadata may arrive after completion without changing i
   assert.throws(() => domain.mergeRun(next, closed.run!));
   assert.throws(() => domain.mergeRun(closed, domain.parseRun({ ...reviewed, artifacts: [{ ...reviewed.artifacts[0], content: "Изменённый текст" }] })));
   assert.throws(() => domain.mergeRun(closed, domain.parseRun({ ...reviewed, artifacts: [{ ...reviewed.artifacts[0], review: { ...reviewed.artifacts[0].review!, sourceSha256: "e".repeat(64) } }] })));
+});
+
+test("only incomplete public research permits retrying a completed preparation", () => {
+  const completed = { ...snapshot(), status: "completed", retryAttemptId: "attempt-1",
+    facilitatorPlan: { summary: "План", unknowns: [], stages: project().stages } };
+  const first = domain.parseRun(completed);
+  const saved = domain.mergeRun(project(), first);
+  const next = domain.parseRun({ ...snapshot(), revision: 3, retryCount: 1 });
+  assert.equal(domain.mergeRun(saved, next).run?.retryCount, 1);
+  assert.throws(() => domain.mergeRun(saved, { ...next, retryCount: undefined }));
+  assert.throws(() => domain.parseRun({ ...completed, research: { ...research(), state: "complete", reasons: [] } }));
+  assert.throws(() => domain.parseRun({ ...completed, research: { ...research(), state: "outcome_unknown" } }));
 });
 
 test("v2 preparation preserves validated analysis, source evidence and limitations across reload", () => {

@@ -16,7 +16,7 @@ from backend.tests.auth_helpers import sign_in
 from backend.tests.test_history_api import FakeProcess, claude_lines, make_app, write_tool_events
 from backend.tests.test_product_api import post, wait_run
 from backend.tests.test_product_facilitation import PLAN, plan_frame
-from backend.tests.test_product_workflow import analysis_frame, begin_versioned, versioned_plan
+from backend.tests.test_product_workflow import ANALYSIS, analysis_frame, begin_versioned, versioned_plan
 
 
 CYCLE_PLAN = {**PLAN, 'stages': [
@@ -70,6 +70,33 @@ def test_plan_acceptance_is_independent_of_start_and_replay(tmp_path, monkeypatc
             async with app.state.database.session() as db:
                 return list(await db.scalars(select(ProductRun.id).where(ProductRun.project_id == pid)))
         assert client.portal.call(count) == [rid]
+
+
+@pytest.mark.parametrize('policy,required', [('public_allowed', True), ('materials_only', False)])
+def test_accepted_plan_preserves_requirement_to_verify_public_research(tmp_path, monkeypatch, policy, required):
+    async def execute(prompt, *args, **kwargs):
+        output = analysis_frame({**ANALYSIS, 'requiresPublicResearch': True}) if 'CORETEAMS_ANALYSIS' in prompt else plan_frame(CYCLE_PLAN)
+        return FakeProcess(claude_lines(output))
+
+    monkeypatch.setattr(main, 'start_claude', execute)
+    app = make_app(tmp_path)
+    with TestClient(app) as client:
+        sign_in(client)
+        body = {**versioned_plan(stages=CYCLE_PLAN['stages']), 'sourcePolicy': policy}
+        pid, _, rid = begin_versioned(client, body)
+        done = wait_run(client, pid, rid)
+        assert done['status'] == 'completed', done
+        state = client.get(f'/api/v2/projects/{pid}/workflow').json()
+        accepted = action(client, pid, 0, 'accept_plan', analysisId=state['analysisId'],
+                          preparationRunId=rid, planVersion=state['planVersion'])
+        assert accepted.status_code == 200, accepted.text
+
+        async def requirement():
+            async with app.state.database.session() as db:
+                project = await db.get(Project, pid)
+                return project.product['acceptedPreparation']['requiresPublicResearch']
+
+        assert client.portal.call(requirement) is required
 
 
 def test_workflow_ownership_and_strict_actions(tmp_path, monkeypatch):

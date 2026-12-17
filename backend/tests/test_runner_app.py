@@ -68,6 +68,31 @@ def test_trusted_roster_not_replayed_to_business_capable_runner_without_registry
                 ws.receive_json()
 
 
+@pytest.mark.parametrize("domain_capable", [False, True])
+def test_named_specialist_replay_requires_its_specific_capability(tmp_path, domain_capable):
+    from backend.product_team import TeamState, request_agent
+
+    agent = request_agent(TeamState(projectId="p1"), competence="специалист по налоговому учёту",
+                          request_id="domain", source="brief").agents[0]
+    ref = {key: getattr(agent, key) for key in ("id", "version", "template", "runtimeName", "definitionSha256", "domain")}
+    transport = RunnerTransport(tmp_path / "transport.db")
+    command = transport.message("p1", "trusted", "trusted", "task", tool_policy="read_only_business", trusted_agents=[ref])
+    app = create_runner_app(transport, {"p1": "test-token-p1"})
+    with TestClient(app) as client:
+        with client.websocket_connect("/v1/runner", headers={"Authorization": "Bearer test-token-p1"}) as ws:
+            ws.send_json({"v": 1, "type": "hello", "project_id": "p1", "runner_version": "test",
+                "last_seq": 0, "session_id": None, "capabilities": {
+                    "read_only_business_v1": True, "trusted_team_v1": True,
+                    "trusted_team_domains_v1": domain_capable}})
+            assert ws.receive_json()["type"] == "welcome"
+            if domain_capable:
+                assert ws.receive_json() == command
+            else:
+                with pytest.raises(WebSocketDisconnect):
+                    ws.receive_json()
+    assert transport.commands("p1") == [command]
+
+
 @pytest.mark.parametrize("policy", ["read_only_preparation", "analysis_only", "read_only_business", "write_business"])
 def test_queued_preparation_is_not_delivered_to_reconnected_legacy_runner(tmp_path, policy):
     transport = RunnerTransport(tmp_path / "transport.db")

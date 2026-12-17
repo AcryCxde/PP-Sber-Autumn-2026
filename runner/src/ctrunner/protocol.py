@@ -9,6 +9,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Final, final
 
 if TYPE_CHECKING:
+    from ctrunner.review import ReviewSnapshot
     from ctrunner.team import TrustedAgent
 
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
@@ -40,9 +41,20 @@ class MessageCmd:
     tool_policy: str | None = None
     business_output_path: str | None = None
     trusted_agents: tuple[TrustedAgent, ...] = ()
+    review_snapshot: ReviewSnapshot | None = None
 
     def __post_init__(self) -> None:
-        if self.trusted_agents and self.tool_policy not in {"read_only_business", "write_business"}:
+        if (self.tool_policy == "independent_review") != (self.review_snapshot is not None):
+            raise ProtocolError("review snapshot requires independent policy")
+        if self.review_snapshot is not None and (
+            len(self.trusted_agents) != 1 or self.input_files or self.roles
+        ):
+            raise ProtocolError("review requires one isolated reviewer")
+        if self.trusted_agents and self.tool_policy not in {
+            "read_only_business",
+            "write_business",
+            "independent_review",
+        }:
             raise ProtocolError("trusted agents require business policy")
         if self.tool_policy not in (
             None,
@@ -50,6 +62,7 @@ class MessageCmd:
             "analysis_only",
             "read_only_business",
             "write_business",
+            "independent_review",
         ):
             raise ProtocolError("unsupported tool_policy")
         if self.tool_policy is not None and self.output is not None:
@@ -91,6 +104,7 @@ class EventKind(StrEnum):
     CHECKPOINT = "checkpoint"
     TURN_INTERRUPTED = "turn_interrupted"
     TURN_RESUMED = "turn_resumed"
+    REVIEW_COMPLETED = "review_completed"
 
 
 def _text(raw: Mapping[str, object], key: str) -> str:
@@ -173,7 +187,13 @@ def _tool_policy(value: object) -> str | None:
     if value is None or (
         isinstance(value, str)
         and value
-        in {"read_only_preparation", "analysis_only", "read_only_business", "write_business"}
+        in {
+            "read_only_preparation",
+            "analysis_only",
+            "read_only_business",
+            "write_business",
+            "independent_review",
+        }
     ):
         return value
     raise ProtocolError("unsupported tool_policy")
@@ -181,6 +201,7 @@ def _tool_policy(value: object) -> str | None:
 
 def parse_message(command_id: str, raw: Mapping[str, object]) -> MessageCmd:
     """Граница: `roles`, `stage`, `input_files` необязательны; `null` — то же, что отсутствие."""
+    from ctrunner.review import parse_snapshot  # noqa: PLC0415 — protocol/type import cycle
     from ctrunner.team import parse_agents  # noqa: PLC0415 — breaks protocol/type import cycle
 
     stage = raw.get("stage")
@@ -196,6 +217,7 @@ def parse_message(command_id: str, raw: Mapping[str, object]) -> MessageCmd:
         if raw.get("business_output_path") is None
         else _input_path(raw["business_output_path"]),
         parse_agents(raw.get("trusted_agents")),
+        parse_snapshot(raw.get("review_snapshot")),
     )
 
 

@@ -202,8 +202,10 @@ async def collect_research(
     if not queries:
         reasons.append('access_denied')  # No application-approved public input: fail closed.
         return snapshot('blocked')
-    if previous and previous.queryVersions != versions:
-        # Never silently reinterpret or refresh previously accepted evidence.
+    if previous and previous.queryVersions != versions and (previous.queryVersions or previous.sources):
+        # An explicit retry may fill an initially missing catalog, but never
+        # reinterpret prior queries or refresh already accepted evidence.
+        versions = previous.queryVersions
         reasons.append('access_denied')
         return snapshot('partial' if sources else 'blocked')
     assert adapter is not None
@@ -289,7 +291,8 @@ async def preparation_research(
             revision=(previous.revision + 1 if previous else 1), state='running', attemptId=run_id,
             stageId=product.stage_id, capabilities=availability(enabled, adapter, policy),
             sources=list(previous.sources) if previous else [],
-            queryVersions=[f'{item.key}:{item.version}' for item in queries[:3]],
+            queryVersions=(previous.queryVersions if previous and previous.queryVersions
+                           else [f'{item.key}:{item.version}' for item in queries[:3]]),
         )
         root.confirmed_answer = {**saved, 'research': claim.model_dump()}
         root_id, project_id = root.run_id, product.project_id

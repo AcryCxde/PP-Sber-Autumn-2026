@@ -67,7 +67,9 @@ async def test_hello_then_events_after_welcome(tmp_path: Path) -> None:
                     "separated_preparation_v1": True,
                     "read_only_business_v1": True,
                     "write_business_v1": True,
+                    "independent_review_v1": True,
                     "trusted_team_v1": True,
+                    "trusted_team_domains_v1": True,
                     "harness_diagnostic_rejection_v1": True,
                 },
             }  # fmt: skip

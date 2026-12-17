@@ -59,6 +59,8 @@ def plan(state: PersistedState, head: Head, *, resumable: bool) -> Recovery:
     turn = state.open_turn
     if turn is None:
         return CLEAN
+    if turn.cmd.review_snapshot is not None:
+        return GiveUp(turn.turn_id)  # unknown paid outcome: never automatically repeat a review
     if head.turn_id == turn.turn_id:
         return Finalize(turn.turn_id, head.sha)
     if state.autoresume_count >= MAX_AUTORESUME:

@@ -43,6 +43,7 @@ class AnalysisContent(BaseModel):
     unknowns: list[Text] = Field(max_length=32)
     sourceIds: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(max_length=64)
     externalClaims: list[ExternalClaim] = Field(default_factory=list, max_length=64)
+    requiresPublicResearch: bool = False
 
     @field_validator("findings", "approaches", "assumptions", "unknowns", "sourceIds")
     @classmethod
@@ -102,6 +103,7 @@ def analysis_instruction(inputs: Mapping[str, Any]) -> str:
         "Это схема, не готовый разбор: заполни её выводами, не списком будущих работ. "
         "state complete допустим только при достаточных основаниях; при ограничениях используй partial. "
         "Не выдумывай источники или доступ. Поиск выполняет только сервер; его статус и прочитанные фрагменты — в research. "
+        "Если решение зависит от актуальных публичных фактов, укажи requiresPublicResearch: true даже при недоступном поиске. "
         "Выдача поиска сама по себе не подтверждает факт. При blocked/partial укажи ограничения; не подменяй их догадкой. "
         "Для каждого использованного внешнего sourceId добавь externalClaims: "
         '[{"findingIndex":0,"sourceId":"source:ID","quote":"Точная цитата из excerpt"}]. '
@@ -281,13 +283,47 @@ class ComparisonContent(BaseModel):
 
     criteria: list[Text] = Field(min_length=1, max_length=32)
     options: list[ComparedOption] = Field(min_length=1, max_length=12)
-    recommendedOptionId: str = Field(min_length=1, max_length=64)
+    recommendedOptionId: Annotated[str, Field(min_length=1, max_length=64)] | None
     sourceIds: list[str] = Field(max_length=64)
 
     @field_validator("criteria", "sourceIds")
     @classmethod
     def meaningful(cls, values: list[str]) -> list[str]:
         return AnalysisContent.meaningful(values)
+
+
+class AdditionalContent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    markdown: Annotated[str, Field(min_length=1, max_length=48000)]
+    sourceIds: list[str] = Field(max_length=64)
+
+    @field_validator("markdown")
+    @classmethod
+    def meaningful_document(cls, value: str) -> str:
+        if not value.strip() or "CORETEAMS_" in value or "\x00" in value:
+            raise ValueError("Invalid stage document")
+        return value
+
+    @field_validator("sourceIds")
+    @classmethod
+    def meaningful_sources(cls, values: list[str]) -> list[str]:
+        return AnalysisContent.meaningful(values)
+
+
+def stage_purpose(stage: Mapping[str, Any]) -> str:
+    purpose = stage.get("purpose", stage["id"])
+    return purpose if purpose in {"understand", "options", "result"} else "additional"
+
+
+def next_plan_stage(plan: Mapping[str, Any], stage_id: str | None = None) -> dict[str, Any] | None:
+    stages = plan["stages"]
+    if stage_id is None:
+        return stages[0]
+    for index, stage in enumerate(stages):
+        if stage["id"] == stage_id:
+            return stages[index + 1] if index + 1 < len(stages) else None
+    raise AnalysisFailure("Execution stage is not in the accepted plan")
 
 
 class WorkflowState(BaseModel):
@@ -297,7 +333,7 @@ class WorkflowState(BaseModel):
     revision: int = 0
     phase: Literal["preparation", "plan_accepted", "understanding_running", "understanding_ready",
                    "options_running", "awaiting_selection", "awaiting_clarifications", "result_running",
-                   "result_ready", "blocked"] = "preparation"
+                   "result_ready", "additional_running", "additional_ready", "blocked"] = "preparation"
     nextAction: Literal["accept_plan", "start_work", "wait", "choose_option", "confirm_clarifications",
                         "review_result", "retry"] = "accept_plan"
     analysisId: str | None = None
@@ -312,6 +348,9 @@ class WorkflowState(BaseModel):
     selection: dict[str, Any] | None = None
     clarifications: dict[str, Any] | None = None
     history: list[dict[str, Any]] = Field(default_factory=list)
+    nextStageId: str | None = None
+    activeStage: dict[str, Any] | None = None
+    additionalResults: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def phase_instruction(phase: str, snapshot: Mapping[str, Any]) -> str:
@@ -337,6 +376,17 @@ def phase_instruction(phase: str, snapshot: Mapping[str, Any]) -> str:
             '{"criteria":["Критерий"],"options":[{"id":"A","title":"Название","summary":"Вывод",'
             '"eligible":true,"reason":"Основание допустимости","tradeoffs":[]}],'
             '"recommendedOptionId":"A","sourceIds":[]}. '
+            "Если ни один вариант не допустим, сохрани причины исключения, recommendedOptionId=null; "
+            "объясни, какое ограничение нужно обсудить. Не выдумывай пригодный вариант ради рекомендации. "
+        )
+    elif phase == "additional":
+        rule = (
+            "Выполни только текущее согласованное поручение stage с его целью, не повторяй весь план. "
+            "Дай самостоятельный полный результат этапа, а не обещание или список будущих работ. "
+            "Учитывай previousStageResults; не изменяй прежние версии. Не создавай файлы: их сохранит сервер. "
+            "Если selection/clarifications ещё нет, не создавай итоговый результат и не выбирай решение. "
+            "Верни только терминальную строку CORETEAMS_ADDITIONAL "
+            '{"markdown":"Полный Markdown результата текущего этапа","sourceIds":[]}. '
         )
     elif phase == "result":
         rule = (
@@ -405,19 +455,20 @@ def phase_markdown(content: UnderstandingContent | ComparisonContent) -> str:
         rendered += "\n"
         for option in content.options:
             rendered += section("Компромиссы: " + _markdown_text(option.id), option.tradeoffs)
-        rendered += "## Рекомендация команды\n\n" + _markdown_text(content.recommendedOptionId) + "\n\n"
+        recommendation = content.recommendedOptionId or "Нет допустимого варианта. Обсудите с фасилитатором причины исключения и уточните ограничения."
+        rendered += "## Рекомендация команды\n\n" + _markdown_text(recommendation) + "\n\n"
     return rendered + section("Основания — идентификаторы сохранённых источников", content.sourceIds)
 
 
 async def _save_phase_document(
     session: AsyncSession, technical_run_id: str, product: ProductRun,
-    content: UnderstandingContent | ComparisonContent,
+    content: UnderstandingContent | ComparisonContent | AdditionalContent,
 ) -> dict[str, Any]:
     # append_artifact commits itself; use its existing transaction-owned event
     # helper so source, phase state and terminal status share one atomic commit.
     from backend.public_events import artifact_saved_event
     from backend.repository import _append_event_in_transaction
-    markdown = phase_markdown(content)
+    markdown = content.markdown if isinstance(content, AdditionalContent) else phase_markdown(content)
     data = markdown.encode("utf-8")
     path = f"coreteams/{product.stage_id}.md"
     event = await _append_event_in_transaction(session, technical_run_id, artifact_saved_event(
@@ -450,7 +501,8 @@ async def complete_workflow_phase(session: AsyncSession, technical_run_id: str, 
     if state.activeRunId != product.id or product.workflow_input is None:
         raise AnalysisFailure("Stale execution phase")
     phase = product.workflow_phase
-    if state.phase != {"understand": "understanding_running", "options": "options_running", "result": "result_running"}[phase]:
+    if state.phase != {"understand": "understanding_running", "options": "options_running", "result": "result_running",
+                       "additional": "additional_running"}[phase]:
         raise AnalysisFailure("Unexpected execution phase")
     known = set(product.workflow_input.get("sourceIds", []))
     if phase == "understand":
@@ -462,8 +514,10 @@ async def complete_workflow_phase(session: AsyncSession, technical_run_id: str, 
     elif phase == "options":
         content = _phase_content(output, "CORETEAMS_COMPARISON", ComparisonContent)
         options = {item.id: item for item in content.options}
-        if (len(options) != len(content.options) or content.recommendedOptionId not in options
-                or not options[content.recommendedOptionId].eligible or not set(content.sourceIds) <= known):
+        eligible_ids = {item.id for item in content.options if item.eligible}
+        recommendation_valid = (content.recommendedOptionId in eligible_ids if eligible_ids
+                                else content.recommendedOptionId is None)
+        if (len(options) != len(content.options) or not recommendation_valid or not set(content.sourceIds) <= known):
             raise AnalysisFailure("Invalid option or source")
         state.optionsVersion += 1
         state.comparison = {**content.model_dump(), "id": str(uuid4()), "version": state.optionsVersion,
@@ -479,8 +533,26 @@ async def complete_workflow_phase(session: AsyncSession, technical_run_id: str, 
         if not any(not item.truncated and item.sha256 and item.size_bytes and item.content for item in artifacts):
             raise AnalysisFailure("Canonical result artifact is missing or incomplete")
         state.phase, state.nextAction = "result_ready", "review_result"
-    saved_document = await _save_phase_document(session, technical_run_id, product, content) if phase in {"understand", "options"} else {}
-    state.history.append({"type": "phase_completed", "phase": phase, "runId": product.id,
+    elif phase == "additional":
+        content = _phase_content(output, "CORETEAMS_ADDITIONAL", AdditionalContent)
+        if not set(content.sourceIds) <= known:
+            raise AnalysisFailure("Unobserved execution source")
+        state.phase, state.nextAction = "additional_ready", "start_work"
+    saved_document = await _save_phase_document(session, technical_run_id, product, content) if phase != "result" else {}
+    if phase == "additional":
+        state.additionalResults.append({"stageId": product.stage_id, "runId": product.id,
+                                        **content.model_dump(), **saved_document})
+    following = next_plan_stage(project.product, product.stage_id)
+    state.nextStageId = following["id"] if following else None
+    if phase != "options":
+        if following is None:
+            state.phase, state.nextAction = "result_ready", "review_result"
+        else:
+            state.nextAction = "start_work"
+            if phase == "result":
+                state.phase = "additional_ready"
+    state.activeStage = None
+    state.history.append({"type": "phase_completed", "phase": phase, "stageId": product.stage_id, "runId": product.id,
                           **saved_document,
                           "understanding": state.understanding if phase == "understand" else None,
                           "comparison": state.comparison if phase == "options" else None})
@@ -519,8 +591,11 @@ def result_review(project: Project, product: ProductRun, artifact: Artifact, ver
             return {**identity, **value["review"], "reviewerAssignmentId": value["reviewerAssignmentId"]}
     snapshot = product.workflow_input or {}
     blocked = required_research_missing(snapshot)
+    reasons = ["Нет подтверждённой независимой проверки этой версии"]
+    if blocked:
+        reasons.append("Обязательные сведения из источников не подтверждены")
     return {**identity, "state": "research_blocked" if blocked else "needs_revision",
-            "reasons": ["Нет подтверждённой независимой проверки этой версии"],
+            "reasons": reasons,
             "missing": ["independent_result_review"] + (["source_evidence"] if blocked else []),
             "sourceIds": snapshot.get("sourceIds", [])}
 

@@ -38,6 +38,7 @@ class EventType(StrEnum):
     RUN_ACCEPTED = "run.accepted"  # gateway
     TEAM_OBSERVED = "team.observed"
     TEAM_CONTRIBUTION = "team.contribution"  # bounded structured evidence; backend-only
+    TEAM_REVIEW = "team.review"
     RUN_STARTED = "run.started"
     ROLE_STARTED = "role.started"
     ROLE_COMPLETED = "role.completed"
@@ -153,6 +154,9 @@ class Translator:
         match event.kind:
             case EventKind.SESSION_STARTED:
                 self._inventory = None  # a new SDK process must prove its own inventory
+            case EventKind.REVIEW_COMPLETED:
+                if (run_id := self._live(event)) is not None:
+                    out.emit(run_id, EventType.TEAM_REVIEW, _object(event.payload))
             case EventKind.ACCESS_DENIED:
                 pass  # служебное и аудит: в публичную ленту не идут
             case EventKind.TURN_STARTED:
@@ -298,8 +302,11 @@ class Translator:
             role = args.get("subagent_type")
             role_id = role if isinstance(role, str) and role else _DEFAULT_ROLE
             run.roles[tool_id] = role_id
-            if (role_id in run.observed_names and author is None
-                    and tool_id not in run.team_finished):
+            if (
+                role_id in run.observed_names
+                and author is None
+                and tool_id not in run.team_finished
+            ):
                 run.team_calls.add(tool_id)
                 self._team_event(out, run_id, run, "sent", tool_id, role_id)
             title = args.get("description")
@@ -331,10 +338,16 @@ class Translator:
                 if not failed and tool_id in run.team_started and run.runtime_id is not None:
                     contribution = parse_contribution(block.get("content"))
                     if contribution is not None:
-                        out.emit(run_id, EventType.TEAM_CONTRIBUTION, {
-                            "runtimeId": run.runtime_id, "callId": tool_id, "agentName": role_id,
-                            "contribution": contribution.to_json(),
-                        })
+                        out.emit(
+                            run_id,
+                            EventType.TEAM_CONTRIBUTION,
+                            {
+                                "runtimeId": run.runtime_id,
+                                "callId": tool_id,
+                                "agentName": role_id,
+                                "contribution": contribution.to_json(),
+                            },
+                        )
             out.emit(run_id, EventType.ROLE_COMPLETED, {
                 "role_id": role_id,
                 "role_instance_id": self._opaque(tool_id),

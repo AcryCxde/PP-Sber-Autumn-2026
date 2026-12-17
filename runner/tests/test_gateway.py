@@ -50,7 +50,9 @@ def test_hello_shape() -> None:
                                     "separated_preparation_v1": True,
                                     "read_only_business_v1": True,
                                     "write_business_v1": True,
-                                    "trusted_team_v1": True}}  # fmt: skip
+                                    "independent_review_v1": True,
+                                    "trusted_team_v1": True,
+                                    "trusted_team_domains_v1": True}}  # fmt: skip
 
 
 def test_parse_welcome() -> None:

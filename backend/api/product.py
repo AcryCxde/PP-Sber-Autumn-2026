@@ -947,8 +947,9 @@ async def retry_run(
             raise ProductError(409, "retry_not_available", "Лимит безопасных повторов исчерпан.")
         if (project.workflow_state or {}).get("activeRunId") != chain.product.id:
             raise ProductError(409, "workflow_stale", "Этот запуск больше не относится к актуальной фазе")
+    retry_research = chain.can_retry_research() and not (project.product or {}).get("acceptedPreparation")
     if (workspace.chains[-1] is not chain or last is None or last.id != data.attemptId
-            or last.status != "failed" or last.error_code not in retryable
+            or not (retry_research or (last.status == "failed" and last.error_code in retryable))
             or chain.facilitation and sum(link.kind == "retry" for link, _ in chain.links) >= MAX_PREPARATION_RETRIES):
         raise ProductError(409, "retry_not_available", "Этот запуск нельзя безопасно повторить.")
     content = await session.scalar(select(Message.content).where(
@@ -979,7 +980,7 @@ async def retry_run(
         project.workflow_state = state.model_dump()
     await start(
         request, session, project, chain.product, client_request_id=client_request_id,
-        content=content, display_text="Повтор на доступной модели", kind="retry",
+        content=content, display_text="Повтор проверки источников" if retry_research else "Повтор на доступной модели", kind="retry",
         owner_id=user.id, request_digest=digest,
         confirmed_answer=(
             {"acceptedPreparation": chain.links[0][0].confirmed_answer["acceptedPreparation"]}
@@ -1046,6 +1047,10 @@ async def approve(
     )
     if existing is not None:
         return receipt(existing)
+    if project.workflow_version == 2 and (project.workflow_state or {}).get("nextStageId") is not None:
+        raise ProductError(409, "result_not_ready", "Согласованные этапы ещё не завершены", {
+            "reasons": ["Выполните оставшиеся этапы принятого плана"], "missing": ["accepted_plan_stages"],
+        })
     if project.workflow_version == 2 and (document.review or {}).get("state") != "ready":
         review = document.review or {"reasons": ["Нет проверки этой версии"], "missing": ["result_review"]}
         raise ProductError(409, "result_not_ready", "Версия не готова к одобрению", {

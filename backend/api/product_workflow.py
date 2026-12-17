@@ -10,10 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.history import SessionDependency
 from backend.auth import CurrentUser
-from backend.models import ProductRun, Project, User, WorkflowAction
+from backend.models import Artifact, ProductRun, Project, User, WorkflowAction
 from backend.product import ProductError, Workspace, load_workspace, request_hash
+from backend.product_exports import SourceSnapshot, read_source, utf8_source
 from backend.product_team import register_project_text
-from backend.product_workflow import AnalysisFailure, WorkflowState, committed_preparation, phase_instruction, preparation_input, source_ids
+from backend.product_workflow import (
+    AnalysisFailure, WorkflowState, committed_preparation, next_plan_stage, phase_instruction,
+    preparation_input, source_ids, stage_purpose,
+)
 
 router = APIRouter()
 IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key", max_length=64)]
@@ -133,12 +137,19 @@ async def accept_plan(
             stage["purpose"] = stage["id"]
     for purpose in ("understand", "options", "result"):
         phase_stage(plan, purpose)
+    if [stage_purpose(stage) for stage in plan["stages"] if stage_purpose(stage) != "additional"] != ["understand", "options", "result"]:
+        raise ProductError(409, "workflow_plan_invalid", "Разбор, варианты и результат должны идти в этом порядке")
+    state.nextStageId = plan["stages"][0]["id"]
     plan["acceptedPreparation"] = {
         "runId": preparation.product.id, "plan": approved,
         "answers": inputs["confirmedAnswers"], "analysisId": analysis.id,
         "analysisRevision": analysis.revision, "inputHash": analysis.inputHash,
         "workflowVersion": 2, "planHash": data.planVersion,
         "inputs": inputs, "preliminaryAnalysis": analysis.model_dump(),
+        "requiresPublicResearch": inputs["sourcePolicy"] == "public_allowed" and (
+            analysis.requiresPublicResearch or bool((inputs.get("research") or {}).get("queryVersions"))
+        ),
+        "requiredSourceIds": analysis.sourceIds,
         "fileIds": preparation.product.file_ids or [], "executionStages": plan["stages"],
     }
     project.product = plan
@@ -165,10 +176,26 @@ async def create_phase(
         original = {**original, "brief": {**original["brief"], "stages": accepted["executionStages"]}}
     if original != current:
         raise ProductError(409, "workflow_stale", "Исходные материалы изменились; повторите подготовку")
-    stage_id = phase_stage(project.product, phase)
+    stage_id = state.nextStageId if phase == "additional" else phase_stage(project.product, phase)
+    stage = next((item for item in project.product["stages"] if item["id"] == stage_id), None)
+    if stage is None or stage_purpose(stage) != phase:
+        raise ProductError(409, "workflow_plan_invalid", "Ожидаемый этап отсутствует в принятом плане")
+    options_index = next(i for i, item in enumerate(project.product["stages"]) if stage_purpose(item) == "options")
+    stage_index = project.product["stages"].index(stage)
+    if stage_index > options_index and (not state.selection or not state.clarifications):
+        raise ProductError(409, "workflow_stale", "Сначала выберите решение и подтвердите уточнения")
+    preceding_ids = {item["id"] for item in project.product["stages"][:stage_index]}
+    state.additionalResults = [item for item in state.additionalResults if item["stageId"] in preceding_ids]
+    previous_documents = {document.stage_id: document for chain in workspace.chains for document in chain.documents
+                          if document.stage_id in preceding_ids}
     inputs = accepted["inputs"]
     snapshot = {
-        "workflowVersion": 2, "revision": state.revision, "stageId": stage_id,
+        "workflowVersion": 2, "revision": state.revision, "stageId": stage_id, "stage": stage,
+        "previousStageResults": state.additionalResults,
+        "previousDocuments": [{"stageId": document.stage_id, "artifactId": document.id,
+                               "version": document.version, "content": document.content,
+                               "complete": document.file is not None}
+                              for document in previous_documents.values()],
         "acceptedPreparation": accepted, "preliminaryAnalysis": accepted["preliminaryAnalysis"],
         "understanding": state.understanding, "comparison": state.comparison,
         "selection": state.selection, "clarifications": state.clarifications,
@@ -184,8 +211,9 @@ async def create_phase(
         parent_run_id=workspace.chains[-1].product.id,
     )
     session.add(product)
-    state.activeRunId = product.id
-    state.phase = {"understand": "understanding_running", "options": "options_running", "result": "result_running"}[phase]
+    state.activeRunId, state.activeStage = product.id, stage
+    state.phase = {"understand": "understanding_running", "options": "options_running", "result": "result_running",
+                   "additional": "additional_running"}[phase]
     state.nextAction = "wait"
     return product
 
@@ -233,6 +261,15 @@ def option_action(state: WorkflowState, data: ActionBody) -> str | None:
     return None
 
 
+def validate_revision_source(workspace: Workspace, state: WorkflowState, data: ReviseResultAction) -> None:
+    document = workspace.document(data.artifactId)
+    last = next((chain for chain in reversed(workspace.chains) if chain.product.workflow_phase == "result"), None)
+    if (state.phase != "result_ready" or document is None or document.version != data.version
+            or last is None or document.product_run_id != last.product.id
+            or not data.text.strip()):
+        raise ProductError(409, "workflow_stale", "Выберите актуальную полную версию результата")
+
+
 @router.post("/projects/{project_id}/workflow/actions")
 async def workflow_action(
     project_id: str, body: dict[str, Any], request: Request,
@@ -245,11 +282,41 @@ async def workflow_action(
         data = TypeAdapter(ActionRequest).validate_python(body, strict=True)
     except ValidationError as error:
         raise ProductError(422, "invalid_request", error.errors()[0]["msg"]) from None
+    digest = request_hash(body)
+    source_snapshot = None
+    source_content = None
+    if isinstance(data, ReviseResultAction):
+        # An already accepted revision must replay even if storage is now down.
+        replay = await session.scalar(select(WorkflowAction).where(
+            WorkflowAction.project_id == project.id, WorkflowAction.client_request_id == key,
+        ))
+        if replay is not None:
+            if replay.request_hash != digest:
+                raise ProductError(409, "idempotency_conflict", "Этот ключ уже использован для другого действия")
+            return replay.response
+        workspace = await load_workspace(session, project)
+        state = await workflow_state(project, workspace)
+        if data.expectedRevision != state.revision:
+            raise ProductError(409, "workflow_stale", "Состояние изменилось; обновите проект")
+        validate_revision_source(workspace, state, data)
+        artifact = await session.get(Artifact, int(data.artifactId[1:]))
+        if artifact is None:
+            raise ProductError(409, "artifact_unavailable", "Исходная версия недоступна")
+        source_snapshot = SourceSnapshot(artifact.storage_key, artifact.sha256, artifact.size_bytes,
+                                         artifact.content, artifact.truncated)
+        await session.rollback()
+        source_content = utf8_source(await read_source(
+            source_snapshot, getattr(request.app.state, "storage", None),
+            request.app.state.settings.artifact_max_storage_bytes,
+        ))
+        await session.refresh(user)
+        project = await require_project(session, project_id, user)
+    # Storage I/O holds no transaction or project lock; revalidate under the same
+    # root lock used by every workflow action before releasing any paid worker.
     await session.execute(update(Project).where(Project.id == project.id).values(updated_at=Project.updated_at))
     await session.refresh(project)
     if project.workflow_version != 2:
         raise ProductError(409, "workflow_unavailable", "Этот проект использует прежний процесс")
-    digest = request_hash(body)
     replay = await session.scalar(select(WorkflowAction).where(
         WorkflowAction.project_id == project.id, WorkflowAction.client_request_id == key,
     ))
@@ -270,22 +337,14 @@ async def workflow_action(
     phase = None
     revision_source = None
     if isinstance(data, ReviseResultAction):
-        from backend.models import Artifact
-        document = workspace.document(data.artifactId)
-        last = workspace.chains[-1] if workspace.chains else None
-        if (state.phase != "result_ready" or document is None or document.version != data.version
-                or last is None or document.product_run_id != last.product.id
-                or last.product.workflow_phase != "result" or not data.text.strip()):
-            raise ProductError(409, "workflow_stale", "Выберите актуальную полную версию результата")
-        artifact = await session.get(Artifact, int(data.artifactId[1:]))
-        if (artifact is None or artifact.truncated or not artifact.content or not artifact.sha256
-                or artifact.size_bytes != len(artifact.content.encode("utf-8"))):
-            raise ProductError(409, "artifact_unavailable", "Полный исходник версии недоступен для доработки")
-        import hashlib
-        if hashlib.sha256(artifact.content.encode("utf-8")).hexdigest() != artifact.sha256:
-            raise ProductError(409, "artifact_unavailable", "Исходник не совпадает с сохранённой версией")
+        validate_revision_source(workspace, state, data)
+        artifact = await session.get(Artifact, int(data.artifactId[1:]), populate_existing=True)
+        if (artifact is None or source_snapshot is None or source_content is None
+                or (artifact.storage_key, artifact.sha256, artifact.size_bytes) != (
+                    source_snapshot.storage_key, source_snapshot.sha256, source_snapshot.size_bytes)):
+            raise ProductError(409, "artifact_unavailable", "Исходник изменился во время чтения; обновите проект")
         revision_source = {"artifactId": data.artifactId, "version": data.version,
-                           "sourceSha256": artifact.sha256, "content": artifact.content, "text": data.text.strip()}
+                           "sourceSha256": artifact.sha256, "content": source_content, "text": data.text.strip()}
         state.history.append({"type": "result_revision_requested", "artifactId": data.artifactId,
                               "version": data.version, "text": data.text.strip()})
         phase = "result"
@@ -294,11 +353,21 @@ async def workflow_action(
     elif isinstance(data, AcceptPlanAction):
         await accept_plan(session, project, workspace, state, data)
     elif isinstance(data, StartWorkAction):
-        if data.planVersion != state.planVersion or state.phase not in {"plan_accepted", "understanding_ready"}:
+        if data.planVersion != state.planVersion or state.nextAction != "start_work":
             raise ProductError(409, "workflow_stale", "План или ожидаемая фаза изменились")
-        phase = "understand" if state.phase == "plan_accepted" else "options"
+        stage = next((item for item in project.product["stages"] if item["id"] == state.nextStageId), None)
+        # Older accepted V2 snapshots did not yet persist the plan cursor.
+        phase = stage_purpose(stage) if stage else ("understand" if state.phase == "plan_accepted" else "options")
     else:
         phase = option_action(state, data)
+        if isinstance(data, ReviseRequirementsAction):
+            state.additionalResults = []
+            state.nextStageId = project.product["stages"][0]["id"]
+            phase = stage_purpose(project.product["stages"][0])
+        elif isinstance(data, (ConfirmClarificationsAction, ConfirmWithoutClarificationsAction)):
+            stage = next_plan_stage(project.product, phase_stage(project.product, "options"))
+            state.nextStageId = stage["id"]
+            phase = stage_purpose(stage)
     if not duplicate_choice:
         state.revision += 1
     product = None
@@ -325,7 +394,8 @@ async def workflow_action(
         await start(
             request, session, project, product, client_request_id=product.id,
             content=phase_instruction(phase, product.workflow_input),
-            display_text={"understand": "Начать содержательный разбор", "options": "Сравнить варианты", "result": "Подготовить выбранный результат"}[phase],
+            display_text={"understand": "Начать содержательный разбор", "options": "Сравнить варианты", "result": "Подготовить выбранный результат",
+                          "additional": "Выполнить этап: " + product.workflow_input["stage"]["title"]}[phase],
             kind="stage", owner_id=user.id,
             confirmed_answer={"acceptedPreparation": project.product["acceptedPreparation"]},
         )

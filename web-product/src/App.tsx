@@ -353,8 +353,8 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
   }
   function startProject() {
     const draft = newProject();
-    // Explicit evaluation opt-in only; known workflows remain unchanged by default.
-    const versioned = api.available && new URLSearchParams(window.location.search).get("workflow") === "2";
+    // New projects use V2; existing projects keep their persisted version.
+    const versioned = api.available && new URLSearchParams(window.location.search).get("workflow") !== "1";
     const next: Project = { ...draft, ...(api.available ? { workflow: "facilitated" as const } : {}),
       ...(versioned ? { workflowVersion: 2 as const, persona: "decision_owner" as const, sourcePolicy: "materials_only" as const,
         stages: draft.stages.map(stage => ({ ...stage, purpose: stage.id as "understand" | "options" | "result" })) } : {}) };
@@ -1580,6 +1580,15 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           <span>Ответственный за реализацию</span>
                         </label>
                       </fieldset>
+                      {p.workflowVersion === 2 ? <label className="field">
+                        <span className="field-label">Источники для анализа</span>
+                        <select className="input" value={p.sourcePolicy} disabled={block || Boolean(p.serverId) || Boolean(p.pending)}
+                          onChange={event => patch({ sourcePolicy: event.target.value === "public_allowed" ? "public_allowed" : "materials_only" })}>
+                          <option value="materials_only">Только мои материалы</option>
+                          <option value="public_allowed">Разрешить открытые источники</option>
+                        </select>
+                        <small className="muted">Внешний поиск использует только утверждённые публичные запросы. Вложения и текст задачи поисковому сервису не отправляются.</small>
+                      </label> : null}
                       <label className="field">
                         <span className="field-label">Название проекта</span>
                         <input
@@ -2192,6 +2201,11 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                               <strong>{stage.title}</strong><p>{stage.goal}</p>
                             </li>)}</ol>
                             <p className="muted">Это согласуемый план, не готовый документ и не свидетельство работы ролей.</p>
+                            {preparing && !planAccepted && run?.status === "completed" && run.retryAttemptId ? <button
+                              type="button" className="secondary" disabled={block || sample || Boolean(p.pending) || Boolean(p.workflowPending)}
+                              onClick={() => void perform("retry", { attemptId: run.retryAttemptId })}>
+                              Повторить проверку источников
+                            </button> : null}
                             {preparing && !planAccepted ? <button className="primary" data-testid="accept-facilitator-plan"
                               disabled={block || Boolean(p.pending) || Boolean(p.workflowPending) || (p.workflowVersion === 2 && !p.workflowState?.planVersion)} onClick={() => {
                                 if (p.workflowVersion === 2) {
@@ -2482,7 +2496,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                       ) : null}
                                     </div>
                                   </div>
-                                  {p.workflowVersion === 2 ? <section className="note" aria-label="Проверка результата" data-testid="result-review">
+                                  {p.workflowVersion === 2 && a.review ? <section className="note" aria-label="Проверка результата" data-testid="result-review">
                                     <h4>{a.review?.state === "ready" ? "Независимая проверка подтверждена" : a.review?.state === "research_blocked" ? "Не хватает обязательных источников" : "Независимая проверка не подтверждена"}</h4>
                                     <p>Сохранение и скачивание не означают готовность к применению или ваше одобрение.</p>
                                     {a.review?.reasons.length ? <ul>{a.review.reasons.map((reason, i) => <li key={i}>{reason}</li>)}</ul> : null}
@@ -2497,7 +2511,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                     </p>
                                   )}
                                 </div>
-                                {p.workflowVersion === 2 && p.workflowState?.phase === "result_ready" && a.stageId === "result" ? <section aria-label="Доработка результата">
+                                {p.workflowVersion === 2 && p.workflowState?.phase === "result_ready" && Boolean(a.review) ? <section aria-label="Доработка результата">
                                   <label>Замечание к выбранной версии<textarea aria-label="Замечание к выбранной версии" rows={3} maxLength={3000} value={p.draftMessage}
                                     disabled={block || Boolean(p.workflowPending)} onChange={event => patch({ draftMessage: event.target.value })} /></label>
                                   <button className="secondary" disabled={block || Boolean(p.workflowPending) || !p.draftMessage.trim() || !a.saved}
@@ -2514,7 +2528,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                         approved(p, a) ||
                                         a.id !== versions[0]?.id ||
                                         !a.saved ||
-                                        (p.workflowVersion === 2 && a.review?.state !== "ready") ||
+                                        (p.workflowVersion === 2 && (a.review?.state !== "ready" || Boolean(p.workflowState?.nextStageId))) ||
                                         (p.outputFormat !== "md" && !exported)
                                       }
                                       onClick={() => perform("approve", approvalBody, a.id)}

@@ -122,6 +122,62 @@ def test_source_success_survives_explicit_preparation_retry(tmp_path, monkeypatc
                 runner.join(timeout=2)
 
 
+@pytest.mark.parametrize('engine', ['cli', 'runner'])
+@pytest.mark.parametrize('missing_catalog', [False, True])
+def test_completed_preparation_can_retry_failed_research_explicitly(tmp_path, monkeypatch, engine, missing_catalog):
+    docker = FakeDocker()
+    app = make_app(tmp_path) if engine == 'cli' else make_runner_app(tmp_path, docker)
+    app.state.settings.product_research_enabled = True
+    provider = ProviderDouble(read_failure=ResearchError('network_error'))
+    app.state.product_research_adapter = provider
+    app.state.product_research_queries = {}
+
+    def output(prompt):
+        return analysis_frame() if 'CORETEAMS_ANALYSIS' in prompt else plan_frame()
+
+    async def start(prompt, *args, **kwargs):
+        return FakeProcess(claude_lines(output(prompt)))
+
+    def script(command, container):
+        return [('run.started', {}), ('message.created', {'role_id': None, 'text': output(command['text'])}), ('run.completed', {})]
+
+    monkeypatch.setattr(main, 'start_claude', start)
+    runner = FakeRunner(app.state.runner_transport, docker, script) if engine == 'runner' else None
+    with TestClient(app) as client:
+        sign_in(client)
+        if runner:
+            runner.start()
+        try:
+            body = {**versioned_plan(), 'sourcePolicy': 'public_allowed'}
+            pid = post(client, 'projects', body).json()['id']
+            if not missing_catalog:
+                app.state.product_research_queries[pid] = (QUERY,)
+            rid = post(client, f'projects/{pid}/runs', {**body, 'stageId': 'facilitation'}).json()['id']
+            previous = wait_run(client, pid, rid)
+            reason = 'access_denied' if missing_catalog else 'network_error'
+            assert previous['status'] == 'completed' and previous['research']['reasons'] == [reason]
+            assert client.get(f'/api/v2/projects/{pid}/runs/{rid}').json() == previous
+            assert len(provider.calls) == (0 if missing_catalog else 2)
+            app.state.product_research_queries[pid] = (QUERY,)
+            provider.read_failure = None
+            key = str(uuid4())
+            payload = {'attemptId': previous['retryAttemptId']}
+            route = f'projects/{pid}/runs/{rid}/retry'
+            retried = post(client, route, payload, key)
+            assert retried.status_code == 200, retried.text
+            done = wait_run(client, pid, rid)
+            assert done['status'] == 'completed' and done['research']['state'] == 'complete', done
+            assert done['analysisId'] != previous['analysisId']
+            assert len(done['research']['sources']) == 1 and 'retryAttemptId' not in done
+            assert post(client, route, payload, key).json() == done
+            assert post(client, route, payload).status_code == 409
+            assert len(provider.calls) == (2 if missing_catalog else 4)
+        finally:
+            if runner:
+                runner.halt.set()
+                runner.join(timeout=2)
+
+
 def test_source_answer_and_restart_do_not_repeat_research(tmp_path, monkeypatch):
     app = make_app(tmp_path)
     app.state.settings.product_research_enabled = True
@@ -311,6 +367,17 @@ async def test_source_claim_uses_read_excerpt_not_search_snippet_and_requires_qu
     assert 'opaque-issued-reference' not in repeated.model_dump_json()
     revoked = await collect(provider, queries=(), previous=result)
     assert revoked.sources == [] and revoked.reasons == ['access_denied']
+
+
+async def test_explicit_research_retry_cannot_rebind_existing_evidence_to_changed_queries():
+    previous = await collect(ProviderDouble())
+    updated = (ApprovedPublicQuery(key=QUERY.key, version=2, public_query='Different approved tariff'),)
+    provider = ProviderDouble()
+    skipped = await collect(provider, queries=updated, previous=previous)
+    assert skipped.queryVersions == previous.queryVersions
+    assert skipped.sources == previous.sources and skipped.reasons == ['access_denied']
+    await collect(provider, queries=updated, previous=skipped)
+    assert provider.calls == []
 
 
 async def test_search_call_and_size_limits_and_redirect_denial():

@@ -181,7 +181,10 @@ class RunnerBridge:
                         "read_only_business": "read_only_business_v1",
                         "write_business": "write_business_v1",
                     }.get(command.get("tool_policy"))
-                    if command.get("trusted_agents") and not self.supports(project, "trusted_team_v1"):
+                    agents = command.get("trusted_agents") or []
+                    if (agents and not self.supports(project, "trusted_team_v1")
+                            or any("domain" in agent for agent in agents)
+                            and not self.supports(project, "trusted_team_domains_v1")):
                         raise TransportError("runner_team_unavailable")
                     if required is not None and not self.supports(project, required):
                         # Replayed queued commands must not reach an older binary

@@ -32,12 +32,15 @@ async function scenario(browser, width, implementer) {
     page.on("request", request => { if (request.method() === "POST" && request.url().endsWith("/workflow/actions")) actions.push(request.postDataJSON()); });
     const registered = await page.request.post(new URL("/api/auth/register", base).href, { data: { email: `test-workflow-${width}@example.test`, password: "Synthetic-Workflow-293" } });
     assert.equal(registered.status(), 201, await registered.text());
-    await page.goto(new URL("/product/?workflow=2", base).href);
+    await page.goto(new URL("/product/", base).href);
     await page.getByRole("button", { name: "Начать свою задачу", exact: true }).click();
     for (let i = 0; i < 4; i++) await page.getByRole("button", { name: "Дальше", exact: true }).click();
     await page.getByRole("button", { name: "Открыть рабочее пространство примера" }).click();
     await page.getByRole("button", { name: "Начать свой проект", exact: true }).click();
     if (implementer) await page.getByRole("radio", { name: "Ответственный за реализацию" }).check();
+    const sourcePolicy = page.getByRole("combobox", { name: /Источники для анализа/ });
+    assert.equal(await sourcePolicy.inputValue(), "materials_only");
+    if (!implementer) await sourcePolicy.selectOption("public_allowed");
     await page.getByLabel("Название проекта", { exact: true }).fill(`Сравнить сервисы ${width}`);
     await page.getByLabel("Какую задачу нужно решить?").fill("Выбрать сервис для обязательной выгрузки отчётов");
     await page.getByLabel("Контекст, факты и ссылки").fill("Только предоставленные материалы, объём пока неизвестен");
@@ -45,6 +48,7 @@ async function scenario(browser, width, implementer) {
     await page.getByTestId("start-facilitation").click();
     const response = await started.catch(async error => { console.error("Initial request diagnostics", await page.locator('[role=\"alert\"], .error-note, .banner').allTextContents()); throw error; });
     assert.equal(response.status(), 201, await response.text());
+    assert.equal(response.request().postDataJSON().sourcePolicy, implementer ? "materials_only" : "public_allowed");
     const prep = await response.json();
     const projectsPath = new URL(response.url()).pathname.replace(/\/runs$/, "");
     const statePath = `${projectsPath}/workflow`;
@@ -76,7 +80,7 @@ async function scenario(browser, width, implementer) {
     assert(registrySnapshot.agents.some(agent => agent.registration === "requested"), "Requested is not runtime availability");
     await registry.getByText("Регистрация запрошена · доступность ещё не подтверждена", { exact: true }).first().waitFor();
     await page.getByTestId("workflow-start-work").click();
-    await page.getByRole("button", { name: "Перейти к сравнению вариантов", exact: true }).click().catch(async error => {
+    await page.getByTestId("workflow-start-work").click().catch(async error => {
       console.error("Understanding diagnostics", await (await page.request.get(statePath)).json(), await page.locator('[role="alert"], .error-note, .banner').allTextContents()); throw error;
     });
     await page.getByTestId("choose-option-B").waitFor().catch(async error => {
