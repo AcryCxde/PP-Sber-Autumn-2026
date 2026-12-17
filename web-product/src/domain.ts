@@ -547,6 +547,16 @@ export function mergeRun(p: Project, run: Run): Project {
     updatedAt: new Date().toISOString(),
   };
 }
+export function restartFacilitation(p: Project): Project {
+  const run = p.run;
+  if (p.workflow !== "facilitated" || !run?.facilitation ||
+      !["completed", "failed"].includes(run.status) || p.pending ||
+      projectRuns(p).some(r => !r.facilitation))
+    throw new Error("Уточнение доступно только после завершения подготовки, до исполнения");
+  return { ...p, runs: projectRuns(p), run: undefined, step: 0,
+    stages: copyStages(p.preparationStages || p.stages), preparationStages: undefined,
+    acceptedFacilitationRunId: undefined, answerDraft: undefined, draftMessage: "" };
+}
 export function acceptFacilitatorPlan(p: Project): Project {
   const run = p.run;
   if (p.workflow !== "facilitated" || !run?.facilitation || run.status !== "completed" ||

@@ -44,7 +44,8 @@ def test_hello_shape() -> None:
     msg = hello_message(project_id="demo-a", runner_version="0.1.0", session_id=None, last_seq=41)
     assert msg == {"v": 1, "type": "hello", "project_id": "demo-a", "runner_version": "0.1.0",
                    "session_id": None, "last_seq": 41,
-                   "capabilities": {"docx_export_v1": True}}  # fmt: skip
+                   "capabilities": {"docx_export_v1": True,
+                                    "read_only_preparation_v1": True}}  # fmt: skip
 
 
 def test_parse_welcome() -> None:
@@ -207,6 +208,13 @@ def test_retried_command_already_processed_is_accepted_again(tmp_path: Path) -> 
     retry = accept_command(raw, inbox_dir=tmp_path, fork_questions=lambda _: None)
     assert retry == command_ack("a1", "accepted")
     assert list(tmp_path.glob("*.json")) == []
+
+
+def test_command_to_raw_preserves_preparation_execution_policy() -> None:
+    cmd = MessageCmd("prepare", "read", tool_policy="read_only_preparation")
+    raw = command_to_raw(cmd)
+    assert raw["tool_policy"] == "read_only_preparation"
+    assert parse_command(raw) == cmd
 
 
 def test_command_to_raw_carries_message_inputs_only_when_given() -> None:

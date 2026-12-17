@@ -14,6 +14,7 @@ import os
 from contextlib import asynccontextmanager
 from typing import Any
 
+from anyio import CancelScope
 from fastapi import APIRouter, FastAPI, WebSocket, WebSocketDisconnect
 
 from backend.runner_transport import RunnerTransport, TransportError
@@ -128,10 +129,14 @@ class RunnerBridge:
             except Exception:  # peer already gone: uvicorn raises ClientDisconnected
                 pass
         finally:
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            # ASGI disconnect/shutdown can cancel the handler while its child
+            # receive/poll tasks are draining. Finish joining them under the same
+            # cancellation model as Starlette, without swallowing handler failures.
+            with CancelScope(shield=True):
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
             if registered:
                 self._connections.discard(project)
                 self._capabilities.pop(project, None)
@@ -170,6 +175,11 @@ class RunnerBridge:
         while True:
             for command in self.transport.commands(project):
                 if command["id"] not in sent:
+                    if (command.get("tool_policy") == "read_only_preparation"
+                            and not self.supports(project, "read_only_preparation_v1")):
+                        # Replayed queued commands must not reach an older binary
+                        # after reconnect, even if admission saw a capable runner.
+                        raise TransportError("runner_preparation_unavailable")
                     await websocket.send_json(command)
                     sent.add(command["id"])
             await asyncio.sleep(self.poll_seconds)

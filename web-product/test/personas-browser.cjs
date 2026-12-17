@@ -6,10 +6,23 @@ const { readFile } = require("node:fs/promises");
 const base = new URL(process.argv[2]);
 assert.equal(base.hostname, "127.0.0.1", "Only the owned local test server is allowed");
 const question = "Площадка уже выбрана и когда она доступна?";
+const executionQuestion = "Какой срок согласован для первого шага?";
 const finalHeading = "Итоговая проверка";
 const source = Buffer.from(`# ${finalHeading}\n\nУсловия и следующий шаг.\n`);
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const postRun = (response) => response.request().method() === "POST" && /\/projects\/[^/]+\/runs$/.test(response.url());
+
+async function answerQuestion(page, path, text, answer, runId) {
+  const waiting = await ready(page, path, "waiting_for_input");
+  assert.deepEqual(waiting.question.questions.map(it => it.text), [text]);
+  await page.getByText(text, { exact: true }).waitFor();
+  await page.getByLabel("Ответ фасилитатору").fill(answer);
+  const submitted = page.waitForResponse(response => response.url().endsWith(`${path}/answers`));
+  await page.getByRole("button", { name: "Ответить и продолжить" }).click();
+  const acknowledged = await submitted;
+  assert.equal(acknowledged.status(), 200, await acknowledged.text());
+  assert.equal((await acknowledged.json()).id, runId);
+}
 
 async function ready(page, path, status) {
   const deadline = Date.now() + 8_000;
@@ -87,18 +100,11 @@ async function scenario(browser, { n, width, implementer, sufficient, answer }) 
     assert.equal(starts[0].stageId, "facilitation");
 
     if (!sufficient) {
-      const waiting = await ready(page, path, "waiting_for_input");
-      assert.deepEqual(waiting.question.questions.map(it => it.text), [question]);
+      await ready(page, path, "waiting_for_input");
       assert.equal(starts.length, 1);
       await page.reload();
       await page.getByRole("button").filter({ hasText: title }).click();
-      await page.getByText(question, { exact: true }).waitFor();
-      await page.getByLabel("Ответ фасилитатору").fill(answer);
-      const submitted = page.waitForResponse(response => response.url().endsWith(`${path}/answers`));
-      await page.getByRole("button", { name: "Ответить и продолжить" }).click();
-      const acknowledged = await submitted;
-      assert.equal(acknowledged.status(), 200, await acknowledged.text());
-      assert.equal((await acknowledged.json()).id, preparation.id);
+      await answerQuestion(page, path, question, answer, preparation.id);
     } else {
       const failed = await ready(page, path, "failed");
       assert.equal(failed.errorCode, "facilitator_plan_invalid");
@@ -118,19 +124,40 @@ async function scenario(browser, { n, width, implementer, sufficient, answer }) 
     if (answer) assert.equal(prepared.messages.filter(it => it.role === "user" && it.text === answer).length, 1);
     const proposal = page.getByRole("region", { name: "План фасилитатора" });
     await proposal.getByText(expected, { exact: true }).waitFor();
+    let acceptedPreparation = preparation.id;
+    if (sufficient) {
+      await page.getByTestId("restart-facilitation").click();
+      await page.getByLabel("Контекст, факты и ссылки").fill("Данных достаточно. Уточнённые вводные: встреча в понедельник");
+      const revisedRequest = page.waitForResponse(postRun);
+      await startFacilitation.click();
+      const revisedResponse = await revisedRequest;
+      assert.equal(revisedResponse.status(), 201, await revisedResponse.text());
+      assert.equal(revisedResponse.url(), prepResponse.url());
+      const revised = await revisedResponse.json();
+      assert.notEqual(revised.id, preparation.id);
+      const revisedPlan = await ready(page, `${new URL(revisedResponse.url()).pathname}/${revised.id}`, "completed");
+      assert.equal(revisedPlan.facilitatorPlan?.summary, "Назначить встречу на понедельник");
+      assert.deepEqual(await (await page.request.get(path)).json(), prepared);
+      await proposal.getByText("Назначить встречу на понедельник", { exact: true }).waitFor();
+      acceptedPreparation = revised.id;
+    }
+    const preparationCount = sufficient ? 2 : 1;
     await proposal.getByRole("button", { name: "План подходит — выбрать команду" }).click();
     const team = page.getByRole("region", { name: "Выбор команды" });
     await team.waitFor();
-    assert.equal(starts.length, 1);
+    assert.equal(starts.length, preparationCount);
     const workRequest = page.waitForResponse(postRun);
     await team.getByRole("button", { name: "Подтвердить команду и запустить работу" }).click();
     const workResponse = await workRequest;
     assert.equal(workResponse.status(), 201, await workResponse.text());
     const execution = await workResponse.json();
-    assert.equal(starts[1].facilitationRunId, preparation.id);
-    assert.notEqual(execution.id, preparation.id);
-    assert.equal(starts[1].team.includes("implementer"), Boolean(implementer));
+    assert.equal(starts[preparationCount].facilitationRunId, acceptedPreparation);
+    assert.notEqual(execution.id, acceptedPreparation);
+    assert.equal(starts[preparationCount].team.includes("implementer"), Boolean(implementer));
     const runPath = new URL(workResponse.url()).pathname + `/${execution.id}`;
+    if (!implementer && !sufficient) {
+      await answerQuestion(page, runPath, executionQuestion, "До пятницы", execution.id);
+    }
     const run = await ready(page, runPath, "completed");
     const final = run.artifacts.find(artifact => artifact.documentId === "result");
     assert(final?.saved);
@@ -152,7 +179,7 @@ async function scenario(browser, { n, width, implementer, sufficient, answer }) 
     assert.deepEqual(await download(page, "md"), source);
     const docx = await download(page, "docx");
     assert.equal(docx.subarray(0, 2).toString(), "PK");
-    assert.equal(starts.length, 2, "Format changes must not create runs");
+    assert.equal(starts.length, preparationCount + 1, "Format changes must not create runs");
     assert.equal(await page.getByRole("button", { name: "Скачать ZIP версии" }).count(), 0);
 
     const root = await page.request.get(new URL("/", base).href);

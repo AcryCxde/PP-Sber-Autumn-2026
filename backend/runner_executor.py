@@ -229,6 +229,14 @@ async def run_via_runner(
                         "generator": "coreteams-docx-node-v1",
                     }
         await manager.ensure_running(project, run_id=run_id)
+        if preparation_stages is not None:
+            deadline = time.monotonic() + app_state.settings.runner_connect_timeout_seconds
+            while not manager.bridge.is_connected(project):
+                if time.monotonic() >= deadline:
+                    raise RunnerRunError("runner_preparation_unavailable")
+                await asyncio.sleep(POLL_SECONDS)
+            if not manager.bridge.supports(project, "read_only_preparation_v1"):
+                raise RunnerRunError("runner_preparation_unavailable")
         if product is not None and product.output_format == "docx":
             deadline = time.monotonic() + app_state.settings.runner_connect_timeout_seconds
             while not manager.bridge.is_connected(project):
@@ -303,6 +311,7 @@ async def run_via_runner(
             transport.message(
                 project, transport_run, run_id, content + materials_note(materials),
                 output=output_spec, backend_run_id=run_id,
+                tool_policy="read_only_preparation" if preparation_stages is not None else None,
             )
 
         # A linked backend attempt can start or continue a single physical runner run.

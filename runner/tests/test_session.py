@@ -15,6 +15,7 @@ from claude_agent_sdk import (
     HookContext,
     Message,
     PermissionResultAllow,
+    PermissionResultDeny,
     PreToolUseHookInput,
     ResultMessage,
     TextBlock,
@@ -272,6 +273,83 @@ async def test_fork_waits_for_answer_from_inbox(env: Env) -> None:
     put(env.inbox_dir, {"id": "c3", "kind": "stop"})
     assert await run is Exit.STOPPED
     assert "fork_answered" in env.kinds()
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+async def test_preparation_blocks_all_mutating_and_custom_tools_before_execution(
+    env: Env, recovery: bool
+) -> None:
+    cmd = MessageCmd("prepare", "read materials", tool_policy="read_only_preparation")
+    client = FakeClient([])
+    if recovery:
+        run = asyncio.create_task(
+            env.session.run(client, Continue("prepare", cmd, 1, ResumeMode.RESUME))
+        )
+        await env.wait_kind(EventKind.TURN_RESUMED)
+    else:
+        put(
+            env.inbox_dir,
+            {"id": "prepare", "kind": "message", "text": cmd.text, "tool_policy": cmd.tool_policy},
+        )
+        run = asyncio.create_task(env.session.run(client))
+        await env.wait_kind(EventKind.TURN_STARTED)
+    try:
+        assert load_state(env.state_file).open_turn.cmd.tool_policy == "read_only_preparation"
+        for tool in (
+            "Write",
+            "Edit",
+            "Bash",
+            "NotebookEdit",
+            "Agent",
+            "Task",
+            "WebFetch",
+            "mcp__custom__mutate",
+            "FutureTool",
+        ):
+            out = await env.session.pre_tool_use(
+                hook_input(tool, {}, env.project), "blocked", {"signal": None}
+            )
+            assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+            verdict = await env.session.can_use_tool(tool, {}, ToolPermissionContext())
+            assert isinstance(verdict, PermissionResultDeny)
+        for tool in ("Read", "Glob", "Grep", "AskUserQuestion"):
+            out = await env.session.pre_tool_use(
+                hook_input(tool, {"file_path": "materials/a.md"}, env.project),
+                "read",
+                {"signal": None},
+            )
+            assert out == {}
+        ask = asyncio.create_task(
+            env.session.can_use_tool(
+                "AskUserQuestion", {"questions": [{"question": "Q?"}]}, ToolPermissionContext()
+            )
+        )
+        await env.wait_kind(EventKind.FORK_QUESTION)
+        fork = env.events_of("fork_question")[-1]["payload"]["fork_id"]
+        put(
+            env.inbox_dir,
+            {"id": "answer", "kind": "fork_answer", "fork_id": fork, "answers": {"Q?": "Yes"}},
+        )
+        assert isinstance(await ask, PermissionResultAllow)
+        out = await env.session.pre_tool_use(
+            hook_input("Bash", {}, env.project), "blocked-after-answer", {"signal": None}
+        )
+        assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+        client.queue.put_nowait(result())
+        await env.wait_kind(EventKind.TURN_COMPLETED)
+        put(env.inbox_dir, {"id": "execute", "kind": "message", "text": "execute"})
+        await env.wait_count(EventKind.TURN_STARTED, 1 if recovery else 2)
+        assert (
+            await env.session.pre_tool_use(
+                hook_input("Write", {"file_path": "report.md"}, env.project),
+                "normal",
+                {"signal": None},
+            )
+            == {}
+        )
+    finally:
+        env.session.request_stop()
+        assert await run is Exit.STOPPED
 
 
 async def test_other_tools_are_allowed(env: Env) -> None:

@@ -115,6 +115,7 @@ async def start_claude(
     permission_mode: str | None = None,
     execution_model: str | None = None,
     gateway_env: dict[str, str] | None = None,
+    preparation: bool = False,
 ) -> subprocess.Popen[str]:
     arguments = [
         "claude",
@@ -125,6 +126,14 @@ async def start_claude(
         "--permission-mode",
         permission_mode or APP_SETTINGS.claude_permission_mode,
     ]
+    if preparation:
+        # --tools removes mutating built-ins rather than merely pre-approving a subset.
+        # MCP and slash commands must not introduce custom side-effecting tools.
+        arguments.extend([
+            "--tools", "Read,Glob,Grep,AskUserQuestion", "--strict-mcp-config",
+            "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
+            "--setting-sources", "",
+        ])
     if resume_session_id:
         arguments.extend(["--resume", resume_session_id])
     env = None
@@ -982,6 +991,7 @@ async def execute_cli_run(
                 str(workspace),
                 resume_session_id,
                 permission_mode=app_state.settings.claude_permission_mode,
+                **({"preparation": True} if preparation_stages is not None else {}),
                 **assignment,
             )
             stderr_task = asyncio.create_task(
@@ -1162,7 +1172,8 @@ async def execute_cli_run(
                         workspace_files, workspace, skip_dirs={MATERIALS_DIR},
                         max_entries=app_state.settings.artifact_scan_max_entries,
                     )
-                    if (prepared is None or streamed and streamed != final_text or pending_writes
+                    streamed_plan = parse_plan_frame(streamed, preparation_stages) if "CORETEAMS_" in streamed else None
+                    if (prepared is None or "CORETEAMS_" in streamed and streamed_plan != prepared or pending_writes
                             or files_before.truncated or after.truncated or after != files_before):
                         run_status, error_code = "failed", "facilitator_plan_invalid"
                     else:

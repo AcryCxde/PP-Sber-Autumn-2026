@@ -231,6 +231,12 @@ def initial_prompt(plan: dict[str, Any], material_names: list[str], *, cli_quest
         *implementer_rules(plan, cli_question_protocol=cli_question_protocol),
     ]
     if plan.get("acceptedPreparation"):
+        if cli_question_protocol and IMPLEMENTER_ROLE not in plan["team"]:
+            lines.append(
+                "Если без ответа пользователя продолжать нельзя, выведи ровно одну строку без Markdown, "
+                "пояснений или вызова Write и остановись: "
+                f'{CLI_QUESTION_MARKER} {{"question":"Один вопрос пользователю?"}}'
+            )
         lines.append(
             "Подготовка согласована: теперь подключи подходящего специалиста Core Team Framework. "
             "Если инструмент Agent доступен, вызови Agent для одной точечной проверки, выбрав подходящую роль "

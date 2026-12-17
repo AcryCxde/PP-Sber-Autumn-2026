@@ -12,11 +12,27 @@ from ctrunner.protocol import (
     StopCmd,
     parse_command,
 )
+from ctrunner.state import OpenTurn, PersistedState, parse_state, to_json
 
 
 def test_parse_message() -> None:
     raw = {"id": "c1", "kind": "message", "text": "привет"}
     assert parse_command(raw) == MessageCmd("c1", "привет")
+
+
+def test_read_only_preparation_is_strict_and_survives_state_roundtrip() -> None:
+    cmd = parse_command(
+        {"id": "c1", "kind": "message", "text": "prepare", "tool_policy": "read_only_preparation"}
+    )
+    assert isinstance(cmd, MessageCmd)
+    assert cmd.tool_policy == "read_only_preparation"
+    state = PersistedState(None, OpenTurn("c1", cmd), None, 0, (cmd,))
+    assert parse_state(to_json(state)) == state
+    for invalid in (False, "default", {}, "read_only"):
+        with pytest.raises(ProtocolError):
+            parse_command(
+                {"id": "c1", "kind": "message", "text": "prepare", "tool_policy": invalid}
+            )
 
 
 def test_parse_fork_answer() -> None:
@@ -75,7 +91,7 @@ def test_parse_message_with_docx_output_contract() -> None:
     assert parse_command(raw) == MessageCmd(
         "c", "go", output=OutputSpec(
             "docx", "coreteams/result.md", "coreteams/result.docx", "coreteams-docx-node-v1"
-        )
+        ),
     )
 
 

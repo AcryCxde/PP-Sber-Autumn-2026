@@ -20,6 +20,7 @@ import {
   mergeRework,
   mergeExecution,
   acceptFacilitatorPlan,
+  restartFacilitation,
   executionPayload,
   FACILITATION_STAGE,
   projectArtifacts,
@@ -778,7 +779,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
   ]);
   const facilitated = p?.workflow === "facilitated";
   const preparing = facilitated && (!run || run.facilitation === true);
-  const preparationRun = p && projectRuns(p).find(r => r.facilitation);
+  const preparationRun = p && [...projectRuns(p)].reverse().find(r => r.facilitation);
   const planAccepted = Boolean(preparationRun && p?.acceptedFacilitationRunId === preparationRun.id);
   const navigationStages = p ? (facilitated
     ? [{ id: FACILITATION_STAGE, title: "Разбор с фасилитатором", goal: "Подготовить и согласовать план" }, ...p.stages]
@@ -2075,6 +2076,14 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                               }}>План подходит — выбрать команду</button> : null}
                           </section>
                         ) : null}
+                        {preparing && run?.facilitation && ["completed", "failed"].includes(run.status) ? (
+                          <button type="button" className="secondary" data-testid="restart-facilitation"
+                            disabled={block || Boolean(p.pending)} onClick={() => {
+                              try {
+                                if (update(restartFacilitation(p))) { setView("onboard"); setStageId(FACILITATION_STAGE); setStageChosen(false); }
+                              } catch (e) { setError(e instanceof Error ? e.message : "Уточнение недоступно"); }
+                            }}>Уточнить вводные и подготовить заново</button>
+                        ) : null}
                         {preparing && planAccepted ? (
                           <section className="facilitator-team" aria-label="Выбор команды">
                             <h3>Выберите AI-роли перед исполнением</h3>
@@ -2121,7 +2130,9 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           <div className="error-note">
                             <p>{run.errorCode?.startsWith("artifact_export_") || run.errorCode === "artifact_format_mismatch"
                               ? "Markdown сохранён, но итоговый файл сформировать не удалось."
-                              : `Запуск завершился ошибкой. ID: ${run.id}.`}</p>
+                              : run.errorCode === "runner_preparation_unavailable"
+                                ? "Исполнитель пока не поддерживает безопасную подготовку. Попросите администратора обновить образ runner и повторите подготовку."
+                                : `Запуск завершился ошибкой. ID: ${run.id}.`}</p>
                             {run.retryAttemptId && !run.errorCode?.startsWith("artifact_export_") && run.errorCode !== "artifact_format_mismatch" ? (
                               <button
                                 type="button"

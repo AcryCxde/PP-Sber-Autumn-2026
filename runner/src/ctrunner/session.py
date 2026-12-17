@@ -489,7 +489,19 @@ class Session:
             case _:
                 assert_never(verdict)
 
+    def _preparation_denied(self, tool: str) -> bool:
+        # The command is durable before query, including fork answers and recovery.
+        # A closed allowlist also rejects MCP, custom tools and delegated execution.
+        state = self._state
+        return (
+            isinstance(state, Working | Committing)
+            and state.cmd.tool_policy == "read_only_preparation"
+            and tool not in {"Read", "Glob", "Grep", "AskUserQuestion"}
+        )
+
     def _verdict(self, tool: str, tool_input: dict[str, Any], cwd: str) -> Verdict:
+        if self._preparation_denied(tool):
+            return Deny("?", "подготовка допускает только чтение материалов и вопрос пользователю")
         try:
             return check(tool, tool_input, Path(cwd), self._policy, self._resolve)
         except Exception as error:  # сбой сторожа не должен пропускать вызов
@@ -499,6 +511,10 @@ class Session:
         self, tool_name: str, tool_input: dict[str, Any], context: ToolPermissionContext
     ) -> PermissionResultAllow | PermissionResultDeny:
         self._touch()
+        if self._preparation_denied(tool_name):
+            return PermissionResultDeny(
+                message="подготовка допускает только чтение и вопрос пользователю"
+            )
         if tool_name != "AskUserQuestion":
             return PermissionResultAllow()
         fork_id = _new_id()

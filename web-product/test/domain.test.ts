@@ -182,6 +182,27 @@ test("both personas can receive a plan without artificial questions; unready pre
     assert.throws(() => mergeRun(p, parseRun({ ...preparation(), facilitatorPlan: { ...plan(), stages: [{ id: "foreign", title: "Other", goal: "Other" }] } })));
   }
 });
+test("restart preparation preserves identity and history without allowing work", () => {
+  const p = { ...newProject(), workflow: "facilitated" as const, serverId: "server-1" };
+  for (const ready of [mergeRun(p, parseRun(preparation())),
+    mergeRun(p, parseRun({ ...preparation(), status: "failed", facilitatorPlan: undefined, errorCode: "facilitator_plan_invalid" }))]) {
+    const next = domain.restartFacilitation(ready);
+    assert.equal(next.id, p.id);
+    assert.equal(next.serverId, p.serverId);
+    assert.equal(next.step, 0);
+    assert.equal(next.run, undefined);
+    assert.equal(next.acceptedFacilitationRunId, undefined);
+    assert.deepEqual(next.runs, [ready.run]);
+    assert.throws(() => domain.executionPayload(next));
+    const reloaded = readProjects(JSON.stringify({ version: 3, projects: [next] }))[0];
+    const revised = mergeRun(reloaded, parseRun({ ...preparation(), id: "prep-2" }));
+    assert.deepEqual(revised.runs, [ready.run]);
+    assert.equal(revised.run?.id, "prep-2");
+    assert.throws(() => domain.executionPayload(revised));
+  }
+  assert.throws(() => domain.restartFacilitation(mergeRun(p, parseRun({ ...preparation(), status: "running", facilitatorPlan: undefined }))));
+  assert.throws(() => domain.restartFacilitation(mergeRun(p, parseRun(base()))));
+});
 test("artifact file link must be a same-origin backend download path", () => {
   const artifact = (downloadUrl: string) => ({
     id: "a1", documentId: "report.docx", stageId: "understand", version: 1, title: "report.docx",

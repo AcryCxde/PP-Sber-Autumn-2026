@@ -9,7 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 FACILITATION_STAGE = "facilitation"
 PLAN_MARKER = "CORETEAMS_PLAN"
-PREPARATION_ERRORS = frozenset({"facilitator_plan_invalid", "cli_question_timeout", "runner_question_unavailable"})
+PREPARATION_ERRORS = frozenset({
+    "facilitator_plan_invalid", "cli_question_timeout", "runner_question_unavailable", "runner_preparation_unavailable",
+})
 MAX_PREPARATION_RETRIES = 2
 
 
@@ -59,9 +61,13 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def parse_plan_frame(output: str, stages: Sequence[Mapping[str, str]]) -> FacilitatorPlan | None:
     """Exactly one final frame, strict fields, reviewed stage identities and order."""
-    candidate = output.strip()
+    transcript = output.strip()
     prefix = PLAN_MARKER + " "
-    if len(candidate) > 24000 or len(candidate.splitlines()) != 1 or not candidate.startswith(prefix):
+    if (not transcript or len(transcript) > 24000 or transcript.count(PLAN_MARKER) != 1
+            or "CORETEAMS_QUESTION" in transcript):
+        return None
+    candidate = transcript.splitlines()[-1].strip()
+    if not candidate.startswith(prefix):
         return None
     try:
         plan = FacilitatorPlan.model_validate(json.loads(candidate[len(prefix):], object_pairs_hook=_unique_object))

@@ -20,7 +20,16 @@ from backend.tests.test_history_api import FakeProcess, claude_lines, make_app, 
 from backend.tests.test_product_api import plan, post, wait_run
 from backend.tests.databases import POSTGRES_URL
 from backend.tests.fake_docker import FakeDocker
-from backend.tests.test_runner_executor import FakeRunner, make_runner_app
+from backend.tests.test_runner_executor import FakeRunner, make_runner_app as runner_app
+
+
+def make_runner_app(tmp_path, docker):
+    app = runner_app(tmp_path, docker)
+    # This script fake bypasses the websocket handshake; advertise only the
+    # capability it is explicitly standing in for in preparation tests.
+    app.state.runner_manager.bridge.is_connected = lambda project: True
+    app.state.runner_manager.bridge.supports = lambda project, capability: capability == "read_only_preparation_v1"
+    return app
 
 
 ASK = "Какое окно времени доступно для проверки?"
@@ -90,7 +99,8 @@ def test_cli_preparation_metadata_failure_is_finalized(tmp_path, monkeypatch):
 def test_same_cli_question_then_accepted_plan_gates_work(tmp_path, monkeypatch, team):
     calls = []
 
-    async def start(prompt, workspace, session=None, *, permission_mode):
+    async def start(prompt, workspace, session=None, *, permission_mode, preparation=False):
+        assert preparation is (len(calls) < 2)
         calls.append((prompt, session))
         if len(calls) == 1:
             assert "CORETEAMS_PLAN" in prompt and CLI_QUESTION_MARKER in prompt
@@ -165,6 +175,133 @@ def test_same_cli_question_then_accepted_plan_gates_work(tmp_path, monkeypatch, 
         assert post(client, f"projects/{pid}/runs", execution).status_code == 409
 
 
+@pytest.mark.parametrize("team", [["editor"], ["implementer"]])
+@pytest.mark.parametrize("question_mode", ["frame", "tool"])
+def test_facilitated_execution_questions_resume_and_freeze_blocks_every_same_run_answer(tmp_path, monkeypatch, team, question_mode):
+    calls = []
+    async def start(prompt, workspace, session=None, **kwargs):
+        calls.append((prompt, session, kwargs))
+        if len(calls) == 1:
+            return FakeProcess(claude_lines(plan_frame()))
+        if len(calls) == 2:
+            if question_mode == "frame":
+                return FakeProcess(claude_lines(CLI_QUESTION_MARKER + " " + json.dumps({"question": ASK})))
+            lines = claude_lines("private question preamble")
+            lines.insert(1, json.dumps({"type": "assistant", "message": {"content": [{
+                "type": "tool_use", "id": "ask-1", "name": "AskUserQuestion", "input": {"questions": [{"question": ASK}]},
+            }]}}))
+            result = json.loads(lines[-1])
+            result["permission_denials"] = [{"tool_name": "AskUserQuestion"}]
+            lines[-1] = json.dumps(result)
+            return FakeProcess(lines)
+        assert session == "session-1" and "Два часа" in prompt
+        return FakeProcess(claude_lines("Работа завершена"))
+    monkeypatch.setattr(main, "start_claude", start)
+    app = make_app(tmp_path)
+    with TestClient(app) as client:
+        user = sign_in(client)
+        pid, body, rid = begin(client, team=team)
+        assert wait_run(client, pid, rid)["status"] == "completed"
+        created = post(client, f"projects/{pid}/runs", {**body, "stageId": "understand", "facilitationRunId": rid})
+        eid = created.json()["id"]
+        waiting = wait_run(client, pid, eid)
+        assert waiting["status"] == "waiting_for_input", waiting
+        assert "private question preamble" not in json.dumps(waiting)
+        async def frozen(value):
+            async with app.state.database.session() as db:
+                current = await db.get(User, user["id"])
+                current.ai_frozen = value
+                await db.commit()
+        client.portal.call(frozen, True)
+        route = f"projects/{pid}/runs/{eid}/answers"
+        answer = {"questionId": waiting["question"]["id"], "answers": {ASK: "Два часа"}}
+        assert post(client, route, answer).status_code == 403
+        assert len(calls) == 2
+        assert client.get(f"/api/v2/projects/{pid}/runs/{eid}").json() == waiting
+        client.portal.call(frozen, False)
+        assert post(client, route, answer).status_code == 200
+        assert wait_run(client, pid, eid)["status"] == "completed"
+        assert len(calls) == 3
+
+
+@pytest.mark.parametrize("executor", ["cli", "runner"])
+def test_final_plan_after_private_intermediate_prose_is_accepted(tmp_path, monkeypatch, executor):
+    prose = "Приватная промежуточная заметка"
+    if executor == "cli":
+        async def start(*args, **kwargs):
+            lines = claude_lines(plan_frame())
+            lines.insert(1, json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": prose}]}}))
+            return FakeProcess(lines)
+        monkeypatch.setattr(main, "start_claude", start)
+        app, runner = make_app(tmp_path), None
+    else:
+        docker = FakeDocker()
+        app = make_runner_app(tmp_path, docker)
+        def script(command, container):
+            return [("run.started", {}), ("message.created", {"role_id": None, "text": prose}),
+                    ("message.created", {"role_id": None, "text": plan_frame()}), ("run.completed", {})]
+        runner = FakeRunner(app.state.runner_transport, docker, script)
+        monkeypatch.setattr(app.state.runner_manager.bridge, "is_connected", lambda project: True)
+        monkeypatch.setattr(app.state.runner_manager.bridge, "supports", lambda project, capability: True)
+    with TestClient(app) as client:
+        sign_in(client)
+        if runner:
+            runner.start()
+        try:
+            pid, _, rid = begin(client)
+            done = wait_run(client, pid, rid)
+            assert done["status"] == "completed" and done["facilitatorPlan"] == PLAN, done
+            assert prose not in json.dumps(done, ensure_ascii=False)
+            assert "CORETEAMS_" not in json.dumps(done)
+        finally:
+            if runner:
+                runner.halt.set()
+                runner.join(timeout=2)
+
+
+@pytest.mark.parametrize("connected", [False, True])
+def test_runner_preparation_fails_closed_before_message_on_old_or_absent_runner(tmp_path, monkeypatch, connected):
+    docker = FakeDocker()
+    app = make_runner_app(tmp_path, docker)
+    app.state.settings.runner_connect_timeout_seconds = 0.01
+    bridge = app.state.runner_manager.bridge
+    monkeypatch.setattr(bridge, "is_connected", lambda project: connected)
+    monkeypatch.setattr(bridge, "supports", lambda project, capability: False)
+    with TestClient(app) as client:
+        sign_in(client)
+        pid, _, rid = begin(client)
+        failed = wait_run(client, pid, rid, ("failed",))
+        assert failed["errorCode"] == "runner_preparation_unavailable", failed
+        async def physical_project():
+            async with app.state.database.session() as db:
+                return (await db.get(Project, pid)).conversation_id.lower()
+        assert app.state.runner_transport.commands(client.portal.call(physical_project)) == []
+
+
+def test_restart_preparation_after_exhausted_error_keeps_history_and_execution_gate(tmp_path, monkeypatch):
+    calls = []
+    async def start(prompt, *args, **kwargs):
+        calls.append(prompt)
+        return FakeProcess(claude_lines("invalid plan" if len(calls) <= 3 else plan_frame()))
+    monkeypatch.setattr(main, "start_claude", start)
+    with TestClient(make_app(tmp_path)) as client:
+        sign_in(client)
+        pid, body, rid = begin(client)
+        failed = wait_run(client, pid, rid, ("failed",))
+        for _ in range(2):
+            assert post(client, f"projects/{pid}/runs/{rid}/retry", {"attemptId": failed["retryAttemptId"]}).status_code == 200
+            failed = wait_run(client, pid, rid, ("failed",))
+        assert "retryAttemptId" not in failed
+        revised_body = {**body, "goal": "Уточнённая задача"}
+        again = post(client, f"projects/{pid}/runs", {**revised_body, "stageId": "facilitation"})
+        assert again.status_code == 201, again.text
+        newer = wait_run(client, pid, again.json()["id"])
+        assert newer["status"] == "completed" and newer["artifacts"] == []
+        assert client.get(f"/api/v2/projects/{pid}/runs/{rid}").json() == failed
+        assert post(client, f"projects/{pid}/runs", {**revised_body, "stageId": "understand"}).status_code == 409
+        assert len(calls) == 4
+
+
 def test_malformed_cli_preparation_question_has_bounded_retry(tmp_path, monkeypatch):
     calls = []
     async def start(*args, **kwargs):
@@ -186,7 +323,8 @@ def test_malformed_cli_preparation_question_has_bounded_retry(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("output", [
-    "Готово", "text\n" + plan_frame(), plan_frame() + "\n" + plan_frame(),
+    "Готово", plan_frame() + "\n" + plan_frame(), plan_frame() + "\ntrailing prose",
+    'CORETEAMS_PLAN broken\n' + plan_frame(),
     plan_frame({**PLAN, "summary": ""}), plan_frame({**PLAN, "unknowns": "none"}),
     plan_frame({**PLAN, "stages": [{"id": "invented", "title": "x", "goal": "x"}]}),
     'CORETEAMS_PLAN {"summary":"a","summary":"b","unknowns":[],"stages":[]}',

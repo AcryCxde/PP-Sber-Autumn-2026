@@ -252,7 +252,7 @@ async def start(
         if not bridge.supports(runner_project, "docx_export_v1"):
             raise ProductError(503, "output_format_unavailable", "DOCX сейчас недоступен")
     implementer_cli = state.settings.executor == "cli" and (
-        product.stage_id == FACILITATION_STAGE and (project.product or {}).get("workflow") == "facilitated"
+        (project.product or {}).get("workflow") == "facilitated"
         or IMPLEMENTER_ROLE in (project.product or {}).get("team", [])
     )
     if getattr(state, "model_routing", None) is not None:
@@ -779,7 +779,7 @@ async def answer(
     saved = link.confirmed_answer or {}
     pause = saved.get("cliCheckpoint")
     if pause and pause.get("implementer"):
-        if chain.facilitation and await session.scalar(select(User.ai_frozen).where(User.id == user.id)):
+        if await session.scalar(select(User.ai_frozen).where(User.id == user.id)):
             raise ProductError(403, "ai_access_frozen", "AI-доступ временно приостановлен.")
         await session.execute(update(Run).where(Run.id == attempt.id).values(status=Run.status))
         if time.time() >= pause["expiresAt"]:

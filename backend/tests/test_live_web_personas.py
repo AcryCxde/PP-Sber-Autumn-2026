@@ -19,6 +19,7 @@ from backend.tests.test_history_api import FakeProcess, claude_lines, write_tool
 
 ROOT = Path(__file__).resolve().parents[2]
 ASK = "Площадка уже выбрана и когда она доступна?"
+EXECUTION_ASK = "Какой срок согласован для первого шага?"
 MATERIAL = b"A synthetic material for the facilitator\n"
 
 
@@ -43,10 +44,13 @@ class BrowserExecutor:
 
         if sufficient and len(calls) == 1:
             return FakeProcess(claude_lines("Завершено без валидного плана"))
-        if len(calls) == 2:
+        if not technical_role and not sufficient and len(calls) == 3:
+            return FakeProcess(claude_lines(f"{CLI_QUESTION_MARKER} " + json.dumps({"question": EXECUTION_ASK})))
+        revised_brief = "Уточнённые вводные: встреча в понедельник" in prompt
+        if len(calls) == 2 or (sufficient and revised_brief and len(calls) == 3):
             summary = "Согласовать утреннее окно" if "только утром" in prompt else "Уточнить условия выбора площадки"
             if sufficient:
-                summary = "Подготовить согласованный план проверки"
+                summary = "Назначить встречу на понедельник" if revised_brief else "Подготовить согласованный план проверки"
             plan = {
                 "summary": summary,
                 "unknowns": [] if sufficient or "только утром" in prompt else ["Площадка не выбрана"],
@@ -113,7 +117,7 @@ def test_live_web_personas(tmp_path, monkeypatch):
         )
         assert completed.returncode == 0, f"{completed.stdout}\n{completed.stderr}"
         assert len(fake.transcripts) == 3
-        assert sorted(map(len, fake.transcripts.values())) == [3, 3, 4]
+        assert sorted(map(len, fake.transcripts.values())) == [4, 4, 4]
         print(completed.stdout, end="")
     finally:
         server.should_exit = True
