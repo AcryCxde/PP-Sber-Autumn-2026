@@ -38,6 +38,26 @@ async function ready(page, path, status) {
   assert.fail(`Expected ${status}; last snapshot: ${JSON.stringify(run)}`);
 }
 
+async function sidebarEvidence(page, role, outcome) {
+  const evidence = page.getByRole("region", { name: "Команда проекта", exact: true });
+  const label = evidence.getByText(role, { exact: true });
+  const status = evidence.getByText(outcome, { exact: true });
+  await label.waitFor();
+  await status.waitFor();
+  assert.equal(await evidence.locator("li").count(), 1, "Only the latest event per current-run role is shown");
+  for (const text of [label, status]) {
+    await text.scrollIntoViewIfNeeded();
+    assert.equal(await text.isVisible(), true);
+    assert.equal(await text.evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight &&
+        element.scrollWidth <= element.clientWidth && Number.parseFloat(style.fontSize) >= 12;
+    }), true, "Role evidence must be readable and unclipped at the scenario viewport");
+  }
+  return evidence;
+}
+
 async function download(page, format) {
   const responseEvent = page.waitForResponse(response => response.url().endsWith(`/download/${format}`));
   const downloadEvent = page.waitForEvent("download");
@@ -121,6 +141,9 @@ async function scenario(browser, { n, width, implementer, sufficient, answer }) 
     assert.equal(starts.length, 1, "No execution before accepting the plan");
     const expected = sufficient ? "Подготовить согласованный план проверки" : answer.includes("утром") ? "Согласовать утреннее окно" : "Уточнить условия выбора площадки";
     assert.equal(prepared.facilitatorPlan?.summary, expected, JSON.stringify(prepared));
+    assert.deepEqual(prepared.roleEvents ?? [], [], "Preparation must not claim execution by roles");
+    assert.equal(await page.getByRole("region", { name: "Команда проекта", exact: true }).count(), 0,
+      "Team execution evidence is not shown during preparation");
     if (answer) assert.equal(prepared.messages.filter(it => it.role === "user" && it.text === answer).length, 1);
     const proposal = page.getByRole("region", { name: "План фасилитатора" });
     await proposal.getByText(expected, { exact: true }).waitFor();
@@ -155,15 +178,30 @@ async function scenario(browser, { n, width, implementer, sufficient, answer }) 
     assert.notEqual(execution.id, acceptedPreparation);
     assert.equal(starts[preparationCount].team.includes("implementer"), Boolean(implementer));
     const runPath = new URL(workResponse.url()).pathname + `/${execution.id}`;
-    if (!implementer && !sufficient) {
+    if (!sufficient) {
+      const waiting = await ready(page, runPath, "waiting_for_input");
+      assert.deepEqual(waiting.roleEvents, []);
+      await page.getByText(executionQuestion, { exact: true }).waitFor();
+      const waitingEvidence = page.getByRole("region", { name: "Команда проекта", exact: true });
+      const waitingText = waitingEvidence.getByText("Ожидаем события ролей текущего запуска. Выбор команды не подтверждает исполнение.", { exact: true });
+      await waitingText.waitFor();
+      assert.equal(await waitingText.isVisible(), true);
+      assert.equal(await waitingEvidence.locator("li").count(), 0, "Selected team is not observed work");
       await answerQuestion(page, runPath, executionQuestion, "До пятницы", execution.id);
     }
     const run = await ready(page, runPath, "completed");
     const final = run.artifacts.find(artifact => artifact.documentId === "result");
     assert(final?.saved);
     const sidebar = page.getByRole("complementary", { name: "Навигация по проекту" });
+    assert.deepEqual(run.roleEvents.map(event => [event.roleId, event.type]), [
+      ["architect", "role.started"], ["architect", "role.completed"],
+    ]);
+    assert.equal(await page.getByRole("heading", { name: "Исполнение по событиям сервиса" }).count(), 0);
+    await sidebarEvidence(page, "Архитектор", "работа завершена");
     await sidebar.getByRole("button", { name: /Команда проекта/ }).click();
     await page.getByRole("heading", { name: "Исполнение по событиям сервиса" }).waitFor();
+    await page.locator(".role-evidence").getByText(/Архитектор: работа начата/).waitFor();
+    await page.locator(".role-evidence").getByText(/Архитектор: работа завершена/).waitFor();
     const stages = sidebar.getByRole("navigation", { name: "Этапы работы" });
     await stages.getByRole("button", { name: /Итог/ }).click();
     await page.locator(".artifact-head").getByRole("heading", { name: finalHeading, exact: true }).waitFor();
@@ -201,8 +239,22 @@ async function scenario(browser, { n, width, implementer, sufficient, answer }) 
       await page.getByRole("button", { name: "Доработать в новом запуске" }).click();
       const revised = await (await revisionRequest).json();
       assert.equal(revised.parentRunId, execution.id);
-      await ready(page, `${new URL(workResponse.url()).pathname}/${revised.id}`, "completed");
+      const reworked = await ready(page, `${new URL(workResponse.url()).pathname}/${revised.id}`, "completed");
+      assert.deepEqual(reworked.roleEvents.map(event => [event.roleId, event.type]), [
+        ["test", "role.started"], ["test", "role.failed"],
+      ]);
       await page.locator(".artifact-head").getByRole("heading", { name: "Вторая версия", exact: true }).waitFor();
+      assert.equal(await page.getByRole("heading", { name: "Исполнение по событиям сервиса" }).count(), 0);
+      const currentEvidence = await sidebarEvidence(page, "Тестировщик", "ошибка при выполнении");
+      assert.equal(await currentEvidence.getByText("Архитектор", { exact: true }).count(), 0,
+        "The parent run's role must not leak into current-run navigation");
+      await sidebar.getByRole("button", { name: /Команда проекта/ }).click();
+      const history = page.locator(".role-evidence");
+      await history.getByText(/Архитектор: работа начата/).waitFor();
+      await history.getByText(/Архитектор: работа завершена/).waitFor();
+      await history.getByText(/Тестировщик: работа начата/).waitFor();
+      await history.getByText(/Тестировщик: ошибка при выполнении/).waitFor();
+      await stages.getByRole("button", { name: /Итог/ }).click();
       await page.getByLabel("Версия артефакта").selectOption(final.id);
       assert.deepEqual(await download(page, "md"), source);
     } else {

@@ -26,6 +26,9 @@ import {
   projectArtifacts,
   projectMessages,
   projectRuns,
+  latestRoleEvents,
+  roleName,
+  roleEventLabel,
   artifactRunId,
   preferredArtifact,
   approved,
@@ -192,6 +195,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
   const p = sample ? example : projects.find((x) => x.id === activeId);
   const block = busy || Boolean(issue);
   const run = p?.run;
+  const currentRoleEvents = latestRoleEvents(run);
   const studyContext = useRef({ projectId: p?.id, sample });
   studyContext.current = { projectId: p?.id, sample };
   function track(name: EventName, fields: Fields = {}, dedupe?: string) {
@@ -917,14 +921,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                 {projectRuns(p).flatMap((r) =>
                   (r.roleEvents || []).map((e) => (
                     <li key={`${r.id}:${e.id}`}>
-                      {ROLES.find((role) => role.id === e.roleId)?.name || e.roleId}:{" "}
-                      {e.type === "role.started"
-                        ? "работа начата"
-                        : e.type === "role.completed"
-                          ? "работа завершена"
-                          : e.type === "role.finished"
-                            ? "Работа роли завершилась · исход не сообщён"
-                            : "сообщена ошибка"}
+                      {roleName(e.roleId)}: {roleEventLabel(e.type)}
                       <small> · {new Date(e.at).toLocaleString("ru")}</small>
                     </li>
                   )),
@@ -1084,12 +1081,24 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
               <p className="sidebar-caption">Этапы работы</p>
               {stageNav()}
               {facilitated && planAccepted && !preparing ? (
-                <button type="button" className="nav-button" onClick={() => setSideTab("team")}>
-                  <span className="nav-text">
-                    <strong>Команда проекта</strong>
-                    <small>{run?.roleEvents?.length ? "Есть события исполнения" : "Состав согласован · событий ролей пока нет"}</small>
-                  </span>
-                </button>
+                <section className="team-progress" aria-label="Команда проекта">
+                  <button type="button" className="nav-button" onClick={() => setSideTab("team")}>
+                    <span className="nav-text"><strong>Команда проекта</strong></span>
+                  </button>
+                  <p className="team-progress-caption">События текущего запуска</p>
+                  {currentRoleEvents.length ? (
+                    <ul>
+                      {currentRoleEvents.map(event => (
+                        <li key={event.roleId}>
+                          <strong>{roleName(event.roleId)}</strong>
+                          <span>{roleEventLabel(event.type)}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="team-progress-waiting">Ожидаем события ролей текущего запуска. Выбор команды не подтверждает исполнение.</p>
+                  )}
+                </section>
               ) : null}
             </div>
           ) : null}

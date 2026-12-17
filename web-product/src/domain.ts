@@ -116,6 +116,29 @@ export type Run = {
   usage?: Usage;
 };
 export type RoleEvent = { id: string; roleId: string; type: "role.started" | "role.completed" | "role.finished" | "role.failed"; at: string };
+const PUBLIC_ROLE_NAMES: Record<string, string> = {
+  architect: "Архитектор",
+  cto: "Технический директор",
+  dev: "Разработчик",
+  facilitator: "Фасилитатор",
+  keeper: "Хранитель знаний",
+  test: "Тестировщик",
+};
+export function roleName(roleId: string): string {
+  return Object.hasOwn(PUBLIC_ROLE_NAMES, roleId) ? PUBLIC_ROLE_NAMES[roleId] : ROLES.find(role => role.id === roleId)?.name || roleId;
+}
+export function roleEventLabel(type: RoleEvent["type"]): string {
+  return {
+    "role.started": "работа начата",
+    "role.completed": "работа завершена",
+    "role.failed": "ошибка при выполнении",
+    "role.finished": "Работа роли завершилась · исход не сообщён",
+  }[type];
+}
+export function latestRoleEvents(run?: Run): RoleEvent[] {
+  // The snapshot's event order is authoritative; timestamps need not be monotonic.
+  return [...new Map((run?.roleEvents || []).map(event => [event.roleId, event])).values()];
+}
 export type QuestionGroup = { id: string; questions: {
   text: string; header: string | null;
   options: { label: string; description: string | null }[];

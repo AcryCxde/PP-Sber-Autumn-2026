@@ -113,6 +113,34 @@ test("facilitator answer draft survives reload", () => {
     p.answerDraft,
   );
 });
+test("latest role evidence follows snapshot order, not timestamps or the planned team", () => {
+  const event = (id: string, roleId: string, type: domain.RoleEvent["type"], at: string): domain.RoleEvent => ({ id, roleId, type, at });
+  const started = event("1", "architect", "role.started", "2026-12-17T10:02:00Z");
+  const failed = event("2", "dev", "role.failed", "2026-12-17T10:01:00Z");
+  const completed = event("3", "architect", "role.completed", "2026-12-17T10:00:00Z");
+  const restarted = event("4", "dev", "role.started", "2026-12-17T09:59:00Z");
+  const run = parseRun({ ...base(), roleEvents: [started, failed, completed, restarted] });
+  assert.deepEqual(domain.latestRoleEvents(run), [completed, restarted]);
+  assert.deepEqual(run.roleEvents, [started, failed, completed, restarted], "History is not reduced in place");
+  assert.deepEqual(domain.latestRoleEvents(), []);
+  assert.deepEqual(domain.latestRoleEvents(parseRun(base())), []);
+  assert.deepEqual(domain.latestRoleEvents(parseRun({ ...base(), roleEvents: [] })), []);
+  const p = { ...newProject(), runs: [run], run: parseRun({ ...base(), id: "rework" }) };
+  assert.deepEqual(domain.latestRoleEvents(p.run), [], "Closed runs and selected roles are not current evidence");
+  const next = event("new", "test", "role.finished", "2026-12-17T11:00:00Z");
+  assert.deepEqual(domain.latestRoleEvents({ ...p.run, roleEvents: [next] }), [next]);
+  assert.deepEqual(domain.projectRuns(p)[0].roleEvents, run.roleEvents);
+});
+test("role evidence localizes public backend roles and distinguishes confirmed outcomes", () => {
+  for (const [id, label] of Object.entries({ architect: "Архитектор", cto: "Технический директор",
+    dev: "Разработчик", facilitator: "Фасилитатор", keeper: "Хранитель знаний", test: "Тестировщик" }))
+    assert.equal(domain.roleName(id), label);
+  assert.equal(domain.roleName("researcher"), "Исследователь");
+  assert.equal(domain.roleName("future-role"), "future-role", "Unknown historical roles retain their identity");
+  for (const [type, label] of Object.entries({ "role.started": "работа начата", "role.completed": "работа завершена",
+    "role.failed": "ошибка при выполнении", "role.finished": "Работа роли завершилась · исход не сообщён" }))
+    assert.equal(domain.roleEventLabel(type as domain.RoleEvent["type"]), label);
+});
 const plan = () => ({ summary: "Проверим решение до вложений", unknowns: ["Спрос неизвестен"],
   stages: newProject().stages.map(s => ({ ...s, title: `План: ${s.title}` })) });
 const preparation = () => ({ ...base(), stageId: "facilitation", facilitation: true,

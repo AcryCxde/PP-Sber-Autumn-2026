@@ -44,7 +44,7 @@ class BrowserExecutor:
 
         if sufficient and len(calls) == 1:
             return FakeProcess(claude_lines("Завершено без валидного плана"))
-        if not technical_role and not sufficient and len(calls) == 3:
+        if not sufficient and len(calls) == 3:
             return FakeProcess(claude_lines(f"{CLI_QUESTION_MARKER} " + json.dumps({"question": EXECUTION_ASK})))
         revised_brief = "Уточнённые вводные: встреча в понедельник" in prompt
         if len(calls) == 2 or (sufficient and revised_brief and len(calls) == 3):
@@ -62,6 +62,18 @@ class BrowserExecutor:
 
         revised = "Доработка" in prompt
         lines = claude_lines("Результат сохранён.")
+        # Exercise the real CLI parser and public-event projection, not injected API snapshots.
+        role_id = "test" if revised else "architect"
+        lines[1:1] = [
+            json.dumps({"type": "assistant", "message": {"content": [{
+                "type": "tool_use", "id": "role-tool", "name": "Task" if revised else "Agent",
+                "input": {"subagent_type": role_id, "prompt": "Synthetic scoped check"},
+            }]}}),
+            json.dumps({"type": "user", "message": {"content": [{
+                "type": "tool_result", "tool_use_id": "role-tool", "content": "Synthetic outcome",
+                "is_error": revised,
+            }]}}),
+        ]
         for stage in reversed(["result"] if revised else stages):
             heading = "Вторая версия" if revised else "Итоговая проверка"
             lines[1:1] = write_tool_events(f"coreteams/{stage}.md", f"# {heading}\n\nУсловия и следующий шаг.\n")
@@ -117,7 +129,7 @@ def test_live_web_personas(tmp_path, monkeypatch):
         )
         assert completed.returncode == 0, f"{completed.stdout}\n{completed.stderr}"
         assert len(fake.transcripts) == 3
-        assert sorted(map(len, fake.transcripts.values())) == [4, 4, 4]
+        assert sorted(map(len, fake.transcripts.values())) == [4, 4, 5]
         print(completed.stdout, end="")
     finally:
         server.should_exit = True
