@@ -4,6 +4,15 @@ from pathlib import Path
 from backend.parser import MAX_RAW_CONTENT_LENGTH, bounded_file_content, parse_event
 
 
+def test_parser_preserves_observed_child_parent_identity_without_claiming_start() -> None:
+    for message_type, block in [("assistant", {"type": "text", "text": "child"}),
+                                ("user", {"type": "tool_result", "tool_use_id": "read-child", "content": "ok"})]:
+        events = parse_event(json.dumps({"type": message_type, "parent_tool_use_id": "agent-call",
+            "message": {"content": [block]}}))
+        assert events[0]["parent_tool_use_id"] == "agent-call"
+        assert events[0]["type"] != "agent.progress"
+
+
 def test_parser_preserves_all_assistant_blocks_in_order() -> None:
     raw = json.dumps(
         {

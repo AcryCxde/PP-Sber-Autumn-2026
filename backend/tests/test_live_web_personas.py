@@ -80,6 +80,72 @@ class BrowserExecutor:
         return FakeProcess(lines)
 
 
+class VersionedBrowserExecutor:
+    """Synthetic provider only; the browser exercises real routing and persistence."""
+
+    def __init__(self) -> None:
+        self.phases: dict[str, list[str]] = {}
+
+    async def __call__(self, prompt, workspace, session=None, **options):
+        del session
+        source = Path(workspace) / "source.md"
+        if Path(workspace).name.startswith("coreteams-review-"):
+            assert source.is_file() and "Обоснование варианта Б" in source.read_text(encoding="utf-8")
+            # No observed reviewer contribution: the browser must see a draft.
+            return FakeProcess(claude_lines("Проверка не подтверждена."))
+        phases = self.phases.setdefault(workspace, [])
+        if "CORETEAMS_ANALYSIS" in prompt and "Выведи ровно одну строку и заверши ход" in prompt:
+            phases.append("analysis")
+            value = {
+                "state": "partial", "findings": ["Первичный разбор: обязательна выгрузка отчётов"],
+                "approaches": ["Сравнить поставщиков по стоимости и выгрузке"],
+                "assumptions": [], "unknowns": [], "sourceIds": [], "externalClaims": [],
+            }
+            return FakeProcess(claude_lines("CORETEAMS_ANALYSIS " + json.dumps(value, ensure_ascii=False)))
+        phase = options.get("workflow_phase")
+        if phase is None:
+            phases.append("planning")
+            if "Около 1000 операций в месяц" not in prompt:
+                value = {"question": "Какой месячный объём операций?"}
+                return FakeProcess(claude_lines(CLI_QUESTION_MARKER + " " + json.dumps(value, ensure_ascii=False)))
+            value = {
+                "summary": "Сравнить месячные затраты и доступность выгрузки", "unknowns": [],
+                "stages": [{"id": key, "purpose": key, "title": title, "goal": goal} for key, title, goal in (
+                    ("understand", "Разбор задачи", "Подтвердить критерии"),
+                    ("options", "Варианты решения", "Сравнить поставщиков"),
+                    ("result", "Итог", "Оформить выбранный вариант"),
+                )],
+            }
+            return FakeProcess(claude_lines("CORETEAMS_PLAN " + json.dumps(value, ensure_ascii=False)))
+        phases.append(phase)
+        if phase == "understand":
+            value = {"findings": ["При 1000 операциях нужно сохранить выгрузку"],
+                     "assumptions": [], "unknowns": [], "sourceIds": []}
+            frame = "CORETEAMS_UNDERSTANDING "
+        elif phase == "options":
+            value = {
+                "criteria": ["Цена", "Выгрузка отчётов"], "recommendedOptionId": "A", "sourceIds": [],
+                "options": [{"id": key, "title": title, "summary": summary, "eligible": True,
+                             "reason": "Поддерживается выгрузка", "tradeoffs": []} for key, title, summary in (
+                    ("A", "Вариант А", "Меньшая стоимость"),
+                    ("B", "Вариант Б", "Исходный формат выгрузки"),
+                )],
+            }
+            frame = "CORETEAMS_COMPARISON "
+        else:
+            assert phase == "result" and phases[-2] == "options", phases
+            assert '"optionId": "B"' in prompt
+            assert "Сохранить выгрузку отчётов в исходном формате" in prompt
+            document = (
+                "# Обоснование варианта Б\n\nВыбран вариант Б с выгрузкой отчётов в исходном формате.\n\n"
+                "| Условие | Значение |\n| --- | --- |\n| Объём | 1000 операций в месяц |\n"
+            )
+            lines = claude_lines("Документ сохранён.")
+            lines[1:1] = write_tool_events("coreteams/result.md", document)
+            return FakeProcess(lines)
+        return FakeProcess(claude_lines(frame + json.dumps(value, ensure_ascii=False)))
+
+
 def start_browser_server(application):
     listener = socket.create_server(("127.0.0.1", 0))
     ready = threading.Event()
@@ -96,13 +162,15 @@ def start_browser_server(application):
 
 
 @pytest.mark.skipif(os.environ.get("RUN_LIVE_PERSONAS") != "1", reason="set RUN_LIVE_PERSONAS=1 for local Chrome")
-def test_live_web_personas(tmp_path, monkeypatch):
+@pytest.mark.parametrize("versioned", [False, True], ids=["legacy", "workflow_v2"])
+def test_live_web_personas(tmp_path, monkeypatch, versioned):
     product_dist = Path(os.environ.get("PERSONAS_PRODUCT_DIST", ROOT / "web-product/dist")).resolve()
     classic_dist = Path(os.environ.get("PERSONAS_CLASSIC_DIST", ROOT / "frontend/dist")).resolve()
     for dist in (product_dist, classic_dist):
         assert (dist / "index.html").is_file(), f"Build the interface first: {dist}"
 
-    fake = BrowserExecutor()
+    fake = VersionedBrowserExecutor() if versioned else BrowserExecutor()
+    script = "workflow-browser.cjs" if versioned else "personas-browser.cjs"
     monkeypatch.setattr(main, "start_claude", fake)
     database = Database(f"sqlite+aiosqlite:///{tmp_path / 'db' / 'history.db'}")
     node = Path(os.environ.get("PERSONAS_NODE", "/opt/coreteams-docx/node"))
@@ -124,12 +192,17 @@ def test_live_web_personas(tmp_path, monkeypatch):
         assert ready.wait(10) and server.started, "Local product did not start"
         base_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
         completed = subprocess.run(
-            [os.environ.get("PERSONAS_NODE", "node"), str(ROOT / "web-product/test/personas-browser.cjs"), base_url],
-            capture_output=True, text=True, timeout=100, check=False,
+            [os.environ.get("PERSONAS_NODE", "node"), str(ROOT / "web-product/test" / script), base_url],
+            capture_output=True, text=True, timeout=150, check=False,
         )
         assert completed.returncode == 0, f"{completed.stdout}\n{completed.stderr}"
-        assert len(fake.transcripts) == 3
-        assert sorted(map(len, fake.transcripts.values())) == [4, 4, 5]
+        if isinstance(fake, VersionedBrowserExecutor):
+            assert len(fake.phases) == 2
+            assert all(phases == ["analysis", "planning", "analysis", "planning", "understand", "options", "result"]
+                       for phases in fake.phases.values())
+        else:
+            assert len(fake.transcripts) == 3
+            assert sorted(map(len, fake.transcripts.values())) == [4, 4, 5]
         print(completed.stdout, end="")
     finally:
         server.should_exit = True

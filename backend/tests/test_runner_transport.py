@@ -17,6 +17,68 @@ def transport(tmp_path):
     return RunnerTransport(tmp_path / "transport.db")
 
 
+def test_trusted_roster_references_and_observations_roundtrip_without_private_fields(transport):
+    from backend.product_team import TeamState, request_agent
+
+    agent = request_agent(TeamState(projectId="p1"), competence="analyst", request_id="request", source="brief").agents[0]
+    ref = {key: getattr(agent, key) for key in ("id", "version", "template", "runtimeName", "definitionSha256")}
+    command = transport.message("p1", "trusted", "trusted", "private", tool_policy="read_only_business", trusted_agents=[ref])
+    assert RunnerTransport(transport.database).commands("p1") == [command]
+    payload = {"kind": "inventory", "runtimeId": "runtime", "agents": [agent.runtimeName], "callId": None, "agentName": None}
+    assert transport.ingest("p1", 1, draft("team.observed", payload, run="trusted"))
+    with pytest.raises(TransportError, match="private_or_unknown"):
+        transport.ingest("p1", 2, draft("team.observed", {**payload, "prompt": "private"}, "e2", run="trusted"))
+    with pytest.raises(TransportError):
+        transport.message("p2", "bad", "bad", "private", tool_policy="read_only_business", trusted_agents=[{**ref, "prompt": "private"}])
+
+
+def test_structured_team_contribution_is_bounded_strict_and_replayable(transport):
+    transport.message("p1", "run-1", "c1", "private")
+    payload = {"runtimeId": "runtime", "callId": "call-a", "agentName": "ct-" + "a" * 24 + "-v1",
+               "contribution": {"findings": ["Supported conclusion"], "sourceIds": ["source-1"]}}
+    event = draft("team.contribution", payload)
+    assert transport.ingest("p1", 1, event)
+    assert not RunnerTransport(transport.database).ingest("p1", 1, event)
+    assert transport.events("p1", "run-1")[-1]["payload"] == payload
+
+
+@pytest.mark.parametrize("contribution", [
+    {"findings": [], "sourceIds": []},
+    {"findings": ["x" * 2001], "sourceIds": []},
+    {"findings": ["valid"] * 33, "sourceIds": []},
+    {"findings": ["valid"], "sourceIds": ["s"] * 65},
+    {"findings": ["valid"], "sourceIds": ["s" * 161]},
+    {"findings": ["valid"], "sourceIds": [True]},
+    {"findings": ["valid"], "sourceIds": [], "raw": "private"},
+    {"findings": ["CORETEAMS_REVIEW {}"], "sourceIds": []},
+    {"findings": ["private\nraw output"], "sourceIds": []},
+])
+def test_invalid_team_contribution_never_enters_transport(transport, contribution):
+    transport.message("p1", "run-1", "c1", "private")
+    payload = {"runtimeId": "runtime", "callId": "call-a", "agentName": "ct-" + "a" * 24 + "-v1",
+               "contribution": contribution}
+    with pytest.raises(TransportError, match="invalid_team_contribution"):
+        transport.ingest("p1", 1, draft("team.contribution", payload))
+    assert len(transport.events("p1", "run-1")) == 1
+
+
+def test_business_result_path_is_durable_and_replay_cannot_change_it(transport):
+    command = transport.message("p1", "business", "business", "result", tool_policy="write_business",
+        business_output_path="coreteams/result.md")
+    assert RunnerTransport(transport.database).commands("p1") == [command]
+    with pytest.raises(TransportError, match="idempotency_conflict"):
+        transport.message("p1", "business", "business", "result", tool_policy="write_business",
+            business_output_path="coreteams/other.md")
+
+
+@pytest.mark.parametrize("policy,path", [("write_business", None), ("write_business", "../result.md"),
+    ("write_business", "coreteams/private.txt"), ("read_only_business", "coreteams/result.md")])
+def test_business_result_path_is_required_and_restricted(transport, policy, path):
+    with pytest.raises(TransportError):
+        transport.message("p1", "business", "business", "result", tool_policy=policy,
+            business_output_path=path)
+
+
 def test_durable_command_idempotence_and_conflicts(transport):
     expected = transport.message("p1", "run-1", "c1", "go", roles=["reviewer"],
                                  stage="research", input_files=["inputs/a.md"])

@@ -17,6 +17,40 @@ def migration_config(database_path: Path) -> Config:
     return config
 
 
+def test_product_workflow_migration_preserves_legacy_rows_and_rolls_back(tmp_path) -> None:
+    database_path = tmp_path / "workflow.db"
+    config = migration_config(database_path)
+    command.upgrade(config, "20261208_0001")
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("INSERT INTO users (id,email,password_hash,created_at) VALUES ('owner','owner@example.test','hash','2026-12-17')")
+        connection.execute(
+            "INSERT INTO conversations (id,owner_id,title,status,context_state,next_message_seq,created_at,updated_at) "
+            "VALUES ('conversation','owner','History','active','new',0,'2026-12-17','2026-12-17')"
+        )
+        connection.execute(
+            "INSERT INTO projects (id,owner_id,conversation_id,product,scenario,example,name,problem,context,"
+            "answers,custom,team_feedback,notes,setup_step,question_index,stage,status,feedback,feedback_note,"
+            "deleted,created_at,updated_at) "
+            "VALUES ('legacy','owner','conversation',?,'other',0,'','','','[]','[]','','[]','welcome',0,0,'draft','','',0,'2026-12-17','2026-12-17')",
+            (json.dumps({"workflow": "facilitated"}),),
+        )
+        connection.execute(
+            "INSERT INTO product_runs (id,project_id,client_request_id,request_hash,stage_id,created_at) "
+            "VALUES ('preparation','legacy','key','hash','facilitation','2026-12-17')"
+        )
+    command.upgrade(config, "head")
+    with sqlite3.connect(database_path) as connection:
+        assert connection.execute("SELECT workflow_version,product FROM projects").fetchone() == (None, json.dumps({"workflow": "facilitated"}))
+        assert connection.execute("SELECT workflow_input FROM product_runs").fetchone() == (None,)
+    command.downgrade(config, "20261208_0001")
+    with sqlite3.connect(database_path) as connection:
+        assert "workflow_version" not in {row[1] for row in connection.execute("PRAGMA table_info(projects)")}
+        assert "workflow_input" not in {row[1] for row in connection.execute("PRAGMA table_info(product_runs)")}
+        assert connection.execute("SELECT id FROM projects").fetchone() == ("legacy",)
+        assert connection.execute("SELECT id FROM product_runs").fetchone() == ("preparation",)
+    command.upgrade(config, "head")
+
+
 def test_initial_migration_creates_history_tables_and_parent_directory(
     tmp_path,
 ) -> None:

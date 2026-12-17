@@ -35,6 +35,31 @@ def test_read_only_preparation_is_strict_and_survives_state_roundtrip() -> None:
             )
 
 
+@pytest.mark.parametrize("policy", ["read_only_business", "write_business"])
+def test_business_policy_survives_durable_queue(policy: str) -> None:
+    raw = {"id": "business", "kind": "message", "text": "business", "tool_policy": policy}
+    if policy == "write_business":
+        raw["business_output_path"] = "coreteams/result.md"
+    cmd = parse_command(raw)
+    assert isinstance(cmd, MessageCmd)
+    state = PersistedState(None, OpenTurn("business", cmd), None, 0, (cmd,))
+    assert parse_state(to_json(state)) == state
+
+
+@pytest.mark.parametrize("path", [None, "../result.md", "/tmp/result.md", "coreteams/private.txt"])
+def test_business_write_requires_safe_canonical_markdown_path(path: str | None) -> None:
+    with pytest.raises(ProtocolError):
+        parse_command(
+            {
+                "id": "business",
+                "kind": "message",
+                "text": "business",
+                "tool_policy": "write_business",
+                "business_output_path": path,
+            }
+        )
+
+
 def test_parse_fork_answer() -> None:
     raw = {"id": "c2", "kind": "fork_answer", "fork_id": "f1", "answers": {"Вопрос?": "Да"}}
     assert parse_command(raw) == ForkAnswerCmd("c2", "f1", {"Вопрос?": "Да"})
@@ -82,14 +107,18 @@ def test_parse_message_with_inputs() -> None:
 
 
 def test_parse_message_with_docx_output_contract() -> None:
-    raw = _message(output={
-        "format": "docx",
-        "canonical_path": "coreteams/result.md",
-        "export_path": "coreteams/result.docx",
-        "generator": "coreteams-docx-node-v1",
-    })
+    raw = _message(
+        output={
+            "format": "docx",
+            "canonical_path": "coreteams/result.md",
+            "export_path": "coreteams/result.docx",
+            "generator": "coreteams-docx-node-v1",
+        }
+    )
     assert parse_command(raw) == MessageCmd(
-        "c", "go", output=OutputSpec(
+        "c",
+        "go",
+        output=OutputSpec(
             "docx", "coreteams/result.md", "coreteams/result.docx", "coreteams-docx-node-v1"
         ),
     )
@@ -129,22 +158,38 @@ def _message(**extra: object) -> dict[str, object]:
         {"input_files": ["x" * (MAX_INPUT_PATH_LEN + 1)]},
         {"input_files": [f"f{i}" for i in range(MAX_INPUT_FILES + 1)]},
         {"output": {}},
-        {"output": {
-            "format": "pdf", "canonical_path": "coreteams/a.md",
-            "export_path": "coreteams/a.docx", "generator": "coreteams-docx-node-v1",
-        }},
-        {"output": {
-            "format": "docx", "canonical_path": "../a.md",
-            "export_path": "a.docx", "generator": "coreteams-docx-node-v1",
-        }},
-        {"output": {
-            "format": "docx", "canonical_path": "coreteams/a.md",
-            "export_path": "coreteams/b.docx", "generator": "coreteams-docx-node-v1",
-        }},
-        {"output": {
-            "format": "docx", "canonical_path": "coreteams/a.md",
-            "export_path": "coreteams/a.docx", "generator": "other",
-        }},
+        {
+            "output": {
+                "format": "pdf",
+                "canonical_path": "coreteams/a.md",
+                "export_path": "coreteams/a.docx",
+                "generator": "coreteams-docx-node-v1",
+            }
+        },
+        {
+            "output": {
+                "format": "docx",
+                "canonical_path": "../a.md",
+                "export_path": "a.docx",
+                "generator": "coreteams-docx-node-v1",
+            }
+        },
+        {
+            "output": {
+                "format": "docx",
+                "canonical_path": "coreteams/a.md",
+                "export_path": "coreteams/b.docx",
+                "generator": "coreteams-docx-node-v1",
+            }
+        },
+        {
+            "output": {
+                "format": "docx",
+                "canonical_path": "coreteams/a.md",
+                "export_path": "coreteams/a.docx",
+                "generator": "other",
+            }
+        },
     ],
 )
 def test_rejects_bad_message_inputs(extra: dict[str, object]) -> None:

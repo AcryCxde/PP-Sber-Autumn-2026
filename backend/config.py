@@ -69,6 +69,10 @@ class Settings(BaseSettings):
     # Explicit browser origin at the trusted edge; never infer it from forwarded headers.
     admin_public_origin: str | None = None
     runner_harness_diagnostics_enabled: bool = False
+    # No bundled provider: startup must separately inject an authorized adapter
+    # and explicitly approved public queries. Never enable model-selected egress.
+    product_research_enabled: bool = False
+    product_research_timeout_seconds: float = Field(default=10.0, gt=0, le=30)
 
     @field_validator("admin_public_origin")
     @classmethod

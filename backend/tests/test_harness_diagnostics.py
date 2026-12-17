@@ -77,6 +77,34 @@ def test_harness_answer_enqueue_acceptance_gap_unknown(tmp_path):
     assert len(transport.diagnostic_snapshots("backend-2")) == 1
 
 
+def test_separated_preparation_preserves_physical_diagnostic_bindings(tmp_path):
+    from backend.harness_diagnostics import diagnostic_identity
+    from backend.harness_estimate import monotonic, wrapper
+
+    transport = RunnerTransport(tmp_path / "transport.db")
+    transport.message("p1", "run-1", "first", "analyze", backend_run_id="backend-1", tool_policy="analysis_only")
+    source = usage()
+    transport.ingest("p1", 2, source)
+    transport.diagnostic("p1", frame(source, 2, "0.1"))
+    first = transport.diagnostic_snapshots("backend-1")[0]
+    transport.ingest("p1", 3, event("run.completed"))
+    transport.message("p1", "run-2", "second", "plan", backend_run_id="backend-1", tool_policy="analysis_only")
+    assert transport.diagnostic_snapshots("backend-1") == [first]
+    second_source = {**usage(), "run_id": "run-2"}
+    metadata = {**frame(second_source, 5, "0.2"), "transport_run_id": "run-2",
+                "diagnostic_id": diagnostic_identity("p1", "run-2", second_source["event_id"])}
+    transport.ingest("p1", 5, second_source)
+    assert transport.diagnostic("p1", metadata)["status"] == "accepted"
+    reopened = RunnerTransport(transport.database)
+    second = reopened.diagnostic_snapshots("backend-1")[0]
+    assert second["lineage"] == first["lineage"]
+    assert second["physical_lineage"]["transport_run"] == "run-2"
+    assert reopened.diagnostic_snapshots("run-2")[0]["frame"] == second["frame"]
+    projected = monotonic(wrapper(first), wrapper(second))
+    assert projected["estimate"]["value_usd"] == "0.2"  # cumulative total, not 0.3
+    assert monotonic(projected, wrapper(first)) == projected
+
+
 def test_prefeature_source_cannot_gain_guessed_binding(tmp_path):
     transport = RunnerTransport(tmp_path / "transport.db")
     transport.message("p1", "run-1", "client", "go")

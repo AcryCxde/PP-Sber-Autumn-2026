@@ -175,8 +175,15 @@ class RunnerBridge:
         while True:
             for command in self.transport.commands(project):
                 if command["id"] not in sent:
-                    if (command.get("tool_policy") == "read_only_preparation"
-                            and not self.supports(project, "read_only_preparation_v1")):
+                    required = {
+                        "read_only_preparation": "read_only_preparation_v1",
+                        "analysis_only": "separated_preparation_v1",
+                        "read_only_business": "read_only_business_v1",
+                        "write_business": "write_business_v1",
+                    }.get(command.get("tool_policy"))
+                    if command.get("trusted_agents") and not self.supports(project, "trusted_team_v1"):
+                        raise TransportError("runner_team_unavailable")
+                    if required is not None and not self.supports(project, required):
                         # Replayed queued commands must not reach an older binary
                         # after reconnect, even if admission saw a capable runner.
                         raise TransportError("runner_preparation_unavailable")

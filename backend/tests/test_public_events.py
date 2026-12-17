@@ -31,6 +31,16 @@ def test_public_projection_removes_unapproved_fields() -> None:
     }
 
 
+@pytest.mark.parametrize("code", ["workflow_phase_invalid", "runner_preparation_unavailable"])
+def test_known_workflow_failure_preserves_code_without_private_detail(code: str) -> None:
+    projected = project_public_event_data({
+        "type": "run.failed", "status": "failed", "error_code": code,
+        "error": "private executor detail",
+    })
+    assert projected["error_code"] == code
+    assert "private executor detail" not in str(projected)
+
+
 def test_unknown_stored_event_becomes_redacted_placeholder() -> None:
     projected = project_public_event_data(
         {

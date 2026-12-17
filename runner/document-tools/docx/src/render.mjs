@@ -1,58 +1,106 @@
 import {
   BorderStyle,
   Document,
+  ExternalHyperlink,
   Footer,
   HeadingLevel,
   Packer,
   Paragraph,
   Table,
   TableCell,
+  TableLayoutType,
   TableRow,
   TextRun,
   WidthType,
 } from 'docx';
-import { parseMarkdown } from './markdown.mjs';
+import { inline, parseMarkdown } from './markdown.mjs';
 
-const headings = [HeadingLevel.HEADING_1, HeadingLevel.HEADING_2, HeadingLevel.HEADING_3];
+const headings = [HeadingLevel.HEADING_1, HeadingLevel.HEADING_2, HeadingLevel.HEADING_3,
+  HeadingLevel.HEADING_4, HeadingLevel.HEADING_5, HeadingLevel.HEADING_6];
 const borders = { style: BorderStyle.SINGLE, size: 2, color: 'C8D1CF' };
+// A4 width less 18 mm margins, in twips. Explicit grid supports Word and compatible readers.
+const PAGE_WIDTH = 11906;
+const PAGE_MARGIN = 1021;
+const CONTENT_WIDTH = PAGE_WIDTH - PAGE_MARGIN * 2;
 
-function runs(content) {
-  return content.map(item => new TextRun({
-    text: item.text,
-    bold: item.bold === true,
-    font: item.code ? 'Consolas' : 'Arial',
-    size: item.code ? 19 : 21,
-    color: item.code ? '2D4952' : '1B303A',
-  }));
+function runs(content, { bold = false } = {}) {
+  return content.flatMap(item => {
+    const options = {
+      ...(item.bold || bold ? { bold: true } : {}),
+      ...(item.italic ? { italics: true } : {}),
+      ...(item.code ? { font: 'Consolas', size: 19, color: '2D4952' } : {}),
+    };
+    if (item.link) {
+      return [new ExternalHyperlink({ link: item.link, children: [new TextRun({
+        ...options, text: item.text, style: 'Hyperlink',
+      })] }), new TextRun({ text: ` (${item.link})`, ...options })];
+    }
+    return [new TextRun({ text: item.text, ...options })];
+  });
 }
 
 function table(rows) {
+  const columns = Math.max(...rows.map(row => row.length));
+  const columnWidths = Array.from({ length: columns }, (_, index) =>
+    Math.floor(CONTENT_WIDTH / columns) + (index < CONTENT_WIDTH % columns ? 1 : 0));
   return new Table({
-    width: { size: 100, type: WidthType.PERCENTAGE },
-    rows: rows.map((row, rowIndex) => new TableRow({ children: row.map(value => new TableCell({
-      shading: rowIndex === 0 ? { fill: 'E8EEF9' } : undefined,
-      borders: { top: borders, left: borders, bottom: borders, right: borders },
-      children: [new Paragraph({ children: [new TextRun({ text: value, bold: rowIndex === 0 })] })],
-    })) })),
+    width: { size: CONTENT_WIDTH, type: WidthType.DXA },
+    columnWidths,
+    layout: TableLayoutType.FIXED,
+    margins: { top: 90, bottom: 90, left: 110, right: 110 },
+    rows: rows.map((row, rowIndex) => new TableRow({
+      tableHeader: rowIndex === 0,
+      // Body rows may grow across pages; fixed heights/cantSplit would clip very long values.
+      children: columnWidths.map((width, column) => new TableCell({
+        width: { size: width, type: WidthType.DXA },
+        shading: rowIndex === 0 ? { fill: 'E8EEF9' } : undefined,
+        borders: { top: borders, left: borders, bottom: borders, right: borders },
+        children: [new Paragraph({ spacing: { after: 40 },
+          children: runs(inline(row[column] ?? ''), { bold: rowIndex === 0 }) })],
+      })),
+    })),
   });
 }
 
 export async function renderDocx(markdown, { title = 'CoreTeams result', generator = 'coreteams-docx-node-v1', sourceSha256 = '' } = {}) {
   const children = [];
+  const numbering = [];
+  let numberReference;
   for (const block of parseMarkdown(markdown)) {
     if (block.kind === 'heading') children.push(new Paragraph({ heading: headings[block.level - 1], children: runs(block.content) }));
     else if (block.kind === 'bullet') children.push(new Paragraph({ bullet: { level: 0 }, children: runs(block.content) }));
-    else if (block.kind === 'number') children.push(new Paragraph({ numbering: { reference: 'numbers', level: 0 }, children: runs(block.content) }));
-    else if (block.kind === 'code') children.push(new Paragraph({ shading: { fill: 'F1F4F3' }, children: [new TextRun({ text: block.text, font: 'Consolas', size: 18 })] }));
-    else if (block.kind === 'table') children.push(table(block.rows));
-    else children.push(new Paragraph({ children: runs(block.content) }));
+    else if (block.kind === 'number') {
+      if (block.start !== undefined) {
+        numberReference = `numbers-${numbering.length}`;
+        numbering.push({ reference: numberReference, levels: [{ level: 0, format: 'decimal', text: '%1.',
+          alignment: 'left', start: block.start, style: { paragraph: { indent: { left: 480, hanging: 240 } } } }] });
+      }
+      children.push(new Paragraph({ numbering: { reference: numberReference, level: 0 }, children: runs(block.content) }));
+    } else if (block.kind === 'code') {
+      children.push(new Paragraph({ shading: { fill: 'F1F4F3' }, children: block.text.split('\n').map((line, index) =>
+        new TextRun({ text: line, ...(index ? { break: 1 } : {}), font: 'Consolas', size: 18 })) }));
+    } else if (block.kind === 'table') {
+      children.push(table(block.rows));
+      children.push(new Paragraph({ spacing: { after: 120 } }));
+    } else children.push(new Paragraph({ children: runs(block.content) }));
   }
+  const headingStyles = Object.fromEntries([32, 28, 25, 23, 22, 22].map((size, index) => [
+    `heading${index + 1}`, { run: { font: 'Arial', size, bold: true, color: '1B303A' },
+      paragraph: { keepNext: true, spacing: { before: 240, after: 120 } } },
+  ]));
   const document = new Document({
     creator: 'CoreTeams',
     title,
     description: `Generated by ${generator}; source-sha256=${sourceSha256}`,
-    numbering: { config: [{ reference: 'numbers', levels: [{ level: 0, format: 'decimal', text: '%1.', alignment: 'left' }] }] },
+    styles: { default: {
+      document: { run: { font: 'Arial', size: 22, color: '1B303A' },
+        paragraph: { spacing: { after: 140, line: 276 }, widowControl: true } },
+      ...headingStyles,
+    } },
+    numbering: { config: numbering },
     sections: [{
+      properties: { page: { size: { width: PAGE_WIDTH, height: 16838 },
+        margin: { top: PAGE_MARGIN, bottom: PAGE_MARGIN, left: PAGE_MARGIN, right: PAGE_MARGIN } } },
       children,
       footers: { default: new Footer({ children: [new Paragraph({ children: [new TextRun({ text: `CoreTeams · ${generator}`, size: 16, color: '5E7175' })] })] }) },
     }],

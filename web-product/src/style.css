@@ -22,6 +22,14 @@
   font-synthesis: none;
 }
 
+/* Versioned preparation uses the existing three workspace zones. */
+.source-evidence, .workflow-panel { margin-bottom: 24px; padding-bottom: 20px; border-bottom: 1px solid var(--line); min-width: 0; }
+.source-entry, .workflow-option { margin: 16px 0; padding: 14px; border: 1px solid var(--line); border-radius: 11px; min-width: 0; overflow-wrap: anywhere; }
+.source-entry blockquote { margin: 12px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
+.workflow-panel .actions { flex-wrap: wrap; }
+.workflow-panel .actions button { white-space: normal; }
+.source-evidence small, .facilitator-plan li { overflow-wrap: anywhere; }
+
 /* ---------- Base ---------- */
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; }

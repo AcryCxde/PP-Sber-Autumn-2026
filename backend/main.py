@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from contextlib import asynccontextmanager
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -61,7 +61,16 @@ from backend.repository import (
 )
 from backend.runner_app import RunnerBridge, create_runner_router
 from backend.product import CLI_QUESTION_MARKER, ProductError, implementer_answer_prompt, parse_cli_question
-from backend.product_facilitation import FACILITATION_STAGE, parse_plan_frame
+from backend.product_facilitation import FACILITATION_STAGE, parse_plan_frame, plan_snapshot
+from backend.product_research import prepare_app_research
+from backend.product_team import observe_runtime_event
+from backend.workflow_review_runtime import (
+    accept_options, apply_review, contribution_instruction, prepare_team, review_result, result_text as contribution_text,
+)
+from backend.product_workflow import (
+    AnalysisFailure, analysis_instruction, committed_preparation, complete_workflow_phase,
+    phase_instruction, planning_instruction, save_analysis, split_analysis, workflow_runtime_context,
+)
 from backend.runner_executor import run_via_runner
 from backend.runner_transport import RunnerTransport
 from backend.storage import create_storage
@@ -115,7 +124,11 @@ async def start_claude(
     permission_mode: str | None = None,
     execution_model: str | None = None,
     gateway_env: dict[str, str] | None = None,
-    preparation: bool = False,
+    preparation: bool | Literal["analysis_only"] = False,
+    trusted_agents: dict[str, dict[str, Any]] | None = None,
+    workflow_phase: str | None = None,
+    trusted_system_prompt: str | None = None,
+    trusted_read_paths: tuple[str, ...] = (),
 ) -> subprocess.Popen[str]:
     arguments = [
         "claude",
@@ -130,10 +143,23 @@ async def start_claude(
         # --tools removes mutating built-ins rather than merely pre-approving a subset.
         # MCP and slash commands must not introduce custom side-effecting tools.
         arguments.extend([
-            "--tools", "Read,Glob,Grep,AskUserQuestion", "--strict-mcp-config",
+            "--tools", "Read,Glob,Grep" if preparation == "analysis_only" else "Read,Glob,Grep,AskUserQuestion", "--strict-mcp-config",
             "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
             "--setting-sources", "",
         ])
+    if workflow_phase is not None:
+        arguments.extend([
+            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+            "--disable-slash-commands", "--setting-sources", "",
+        ])
+        if trusted_system_prompt is None:
+            arguments.extend(["--tools", "Read,Glob,Grep,Agent,Task,Write" if workflow_phase == "result" else "Read,Glob,Grep,Agent,Task"])
+    if trusted_system_prompt is not None:
+        read_rules = [f"Read({path})" for path in trusted_read_paths]
+        arguments.extend(["--system-prompt", trusted_system_prompt, "--tools", "Read,Agent,Task",
+                          "--allowedTools", ",".join(["Agent", "Task", *read_rules])])
+    if trusted_agents:
+        arguments.extend(["--agents", json.dumps(trusted_agents, ensure_ascii=False)])
     if resume_session_id:
         arguments.extend(["--resume", resume_session_id])
     env = None
@@ -690,6 +716,13 @@ async def execute_cli_run(
     usage = dict(checkpoint.usage) if checkpoint else {}
     preparation_stages: list[dict[str, str]] | None = None
     facilitated_execution = False
+    workflow_input = None
+    runtime_phase: str | None = None
+    workflow_output: str | None = None
+    workflow_public_events: list[Event] = []
+    trusted_agents: dict[str, dict[str, Any]] = {}
+    returned_contributions: dict[str, str] = {}
+    review_evidence = None
 
     async def publish_event(event_data: dict[str, Any]) -> Event:
         async with app_state.database.session() as session:
@@ -812,8 +845,13 @@ async def execute_cli_run(
         async with app_state.database.session() as session:
             event = await append_event(session, run_id, question_asked_event(proposed), commit=False)
             link = await session.get(ProjectRun, run_id)
+            if workflow_input is not None:
+                _, committed = await committed_preparation(session, run_id)
+                if committed is None:
+                    raise AnalysisFailure("Analysis is stale")
             link.confirmed_answer = {
                 **(link.confirmed_answer or {}),
+                **({"questionAnalysisId": committed.id, "questionProtocol": "terminal_question_v1"} if workflow_input is not None else {}),
                 "cliSameRun": True,
                 "cliCheckpoint": {
                     "implementer": implementer_cli,
@@ -874,6 +912,7 @@ async def execute_cli_run(
                 "Если данных достаточно, выведи ровно один финальный кадр CORETEAMS_PLAN с summary, unknowns, "
                 "stages (те же ID и порядок). Если существенный вопрос ещё открыт, выведи один CORETEAMS_QUESTION.\n"
                 + json.dumps({"question": answer["question"], "answer": answer["answer"]}, ensure_ascii=False)
+                + (analysis_instruction(workflow_input) if workflow_input is not None else "")
             )
         if implementer_cli:
             return implementer_answer_prompt([{"question": answer["question"], "answer": answer["answer"]}])
@@ -889,19 +928,58 @@ async def execute_cli_run(
         async with app_state.database.session() as session:
             if failed_model is not None and session.get_bind().dialect.name == "sqlite":
                 await session.execute(text("BEGIN IMMEDIATE"))
+            if runtime_phase is not None and run_status == "completed":
+                try:
+                    await complete_workflow_phase(session, run_id, workflow_output or "")
+                    if runtime_phase == "options":
+                        await accept_options(session, run_id, returned_contributions)
+                    elif runtime_phase == "result" and review_evidence is not None:
+                        try:
+                            await apply_review(session, run_id, review_evidence)
+                        except (AnalysisFailure, ValueError):
+                            # Keep the durable draft when independent review is incomplete.
+                            await session.rollback()
+                            await complete_workflow_phase(session, run_id, workflow_output or "")
+                except AnalysisFailure:
+                    await session.rollback()
+                    final_status, final_error = "failed", "workflow_phase_invalid"
+                else:
+                    final_status, final_error = run_status, error_code
+                    if runtime_phase == "result" and workflow_output:
+                        workflow_public_events.append(await append_event(
+                            session, run_id, message_created_event(workflow_output), commit=False,
+                        ))
+                        assistant_content = workflow_output
+            else:
+                final_status, final_error = run_status, error_code
             finalization = await finalize_run(
                 session,
                 run_id,
                 assistant_content=assistant_content or None,
-                status=run_status,
+                status=final_status,
                 exit_code=exit_code,
                 session_id=observed_session_id,
                 duration_ms=usage.get("duration_ms"),
                 cost_usd=usage.get("cost_usd"),
                 turns=usage.get("num_turns"),
-                error_code=error_code,
-                commit=failed_model is None,
+                error_code=final_error,
+                commit=failed_model is None and runtime_phase is None,
             )
+            if runtime_phase is not None:
+                if run_status == "completed" and finalization.status != "completed":
+                    # Confirmation/session checks can downgrade the terminal. Roll
+                    # back the phase projection and its public message with it.
+                    final_status, final_error = finalization.status, finalization.terminal_event.payload.get("error_code")
+                    await session.rollback()
+                    workflow_public_events.clear()
+                    finalization = await finalize_run(
+                        session, run_id, assistant_content=None, status=final_status,
+                        exit_code=exit_code, session_id=observed_session_id,
+                        duration_ms=usage.get("duration_ms"), cost_usd=usage.get("cost_usd"),
+                        turns=usage.get("num_turns"), error_code=final_error, commit=False,
+                    )
+                if failed_model is None:
+                    await session.commit()
             if routing is not None and failed_model is not None:
                 # Publish the terminal status and remove the failed route from admission atomically.
                 await routing.record_provider_failure(session, failed_model)
@@ -919,8 +997,21 @@ async def execute_cli_run(
                 if project is not None and (project.product or {}).get("workflow") == "facilitated":
                     if product.stage_id == FACILITATION_STAGE:
                         preparation_stages = project.product["stages"]
+                        workflow_input = product.workflow_input if project.workflow_version == 2 else None
+                        if project.workflow_version == 2 and workflow_input is None:
+                            raise AnalysisFailure("Missing preparation input")
                     else:
                         facilitated_execution = True
+            runtime_context = await workflow_runtime_context(session, run_id)
+            if runtime_context is not None:
+                runtime_phase, runtime_snapshot = runtime_context
+                if runtime_phase == "result" and (not runtime_snapshot.get("selection") or not runtime_snapshot.get("clarifications")):
+                    raise AnalysisFailure("Result requires an explicit confirmed decision")
+                content = phase_instruction(runtime_phase, runtime_snapshot)
+                trusted_agents = await prepare_team(session, run_id, runtime_phase)
+                if runtime_phase == "options":
+                    content += contribution_instruction()
+                await session.commit()
         workspace = conversation_workspace(
             app_state.workspace_root,
             conversation_id,
@@ -982,6 +1073,12 @@ async def execute_cli_run(
             else:
                 checkpoint = None
                 content = cli_answer_prompt(answer)
+        analysis_phase = workflow_input is not None
+        if workflow_input is not None:
+            await prepare_app_research(app_state, run_id)
+            async with app_state.database.session() as session:
+                inputs, _ = await committed_preparation(session, run_id)
+            content = analysis_instruction(inputs)
         while error_code is None:
             result_event = normalized_event("result")
             has_result = False
@@ -992,12 +1089,14 @@ async def execute_cli_run(
             finished_role_calls: set[str] = set()
             tool_seen = False
             model_failed = False
+            question_before_analysis = False
             process = await start_claude(
                 content,
                 str(workspace),
                 resume_session_id,
                 permission_mode=app_state.settings.claude_permission_mode,
-                **({"preparation": True} if preparation_stages is not None else {}),
+                **({"preparation": "analysis_only" if workflow_input is not None else True} if preparation_stages is not None else {}),
+                **({"workflow_phase": runtime_phase, "trusted_agents": trusted_agents} if runtime_phase is not None else {}),
                 **assignment,
             )
             stderr_task = asyncio.create_task(
@@ -1007,6 +1106,10 @@ async def execute_cli_run(
             async for line in process_output(process):
                 for event_data in parse_event(line):
                     event_type = event_data["type"]
+                    if runtime_phase is not None and trusted_agents and event_type in {"session", "tool", "tool_result", "message", "thinking"}:
+                        async with app_state.database.session() as session:
+                            await observe_runtime_event(session, run_id, event_data)
+                            await session.commit()
                     if event_type == "api_error":
                         model_failed = model_failed or provider_failure(event_data.get("api_error"), event_data.get("content"))
                         continue
@@ -1021,8 +1124,23 @@ async def execute_cli_run(
                         continue
 
                     if event_type == "tool":
+                        if runtime_phase is not None and (
+                            event_data.get("name") not in ({"Read", "Glob", "Grep", "Agent", "Task", "Write"}
+                                if runtime_phase == "result" else {"Read", "Glob", "Grep", "Agent", "Task"})
+                        ):
+                            raise AnalysisFailure("Forbidden tool in workflow phase")
+                        if runtime_phase == "result" and event_data.get("name") == "Write":
+                            tool_input = event_data.get("input")
+                            if (not isinstance(tool_input, dict) or not isinstance(tool_input.get("file_path"), str)
+                                    or normalize_artifact_path(workspace, tool_input["file_path"]) != f"coreteams/{runtime_snapshot['stageId']}.md"):
+                                raise AnalysisFailure("Write outside canonical workflow result")
+                        if workflow_input is not None and event_data.get("name") not in {"Read", "Glob", "Grep"}:
+                            raise AnalysisFailure("Forbidden tool in versioned preparation")
                         tool_seen = True
                         if event_data.get("name") == "AskUserQuestion":
+                            if workflow_input is not None:
+                                analysis, _ = split_analysis("\n".join(assistant_parts))
+                                question_before_analysis = question_before_analysis or analysis is None
                             if project_cli:
                                 unresolved_question_calls.append(event_data)
                             elif routing is not None or implementer_cli:
@@ -1032,7 +1150,7 @@ async def execute_cli_run(
                         tool_id = event_data.get("tool_id")
                         tool_input = event_data.get("input")
                         role = tool_input.get("subagent_type") if isinstance(tool_input, dict) else None
-                        if (facilitated_execution and event_data.get("name") in ("Agent", "Task")
+                        if (runtime_phase is None and facilitated_execution and event_data.get("name") in ("Agent", "Task")
                                 and isinstance(tool_id, str) and tool_id
                                 and tool_id not in role_calls and tool_id not in finished_role_calls
                                 and role in PUBLIC_AGENT_ROLES):
@@ -1041,6 +1159,8 @@ async def execute_cli_run(
                         continue
 
                     if event_type == "tool_result":
+                        if runtime_phase == "options" and event_data.get("result_confirmed") is True and not event_data.get("is_error"):
+                            returned_contributions[str(event_data.get("tool_id"))] = contribution_text(event_data.get("content"))
                         tool_seen = True
                         tool_id = event_data.get("tool_id")
                         if (isinstance(tool_id, str) and tool_id in role_calls
@@ -1073,16 +1193,19 @@ async def execute_cli_run(
                                 if isinstance(file_path, str) and isinstance(
                                     file_content, str
                                 ):
-                                    if implementer_cli:
+                                    if implementer_cli or runtime_phase is not None:
                                         pending_writes.append((file_path, file_content))
                                     else:
                                         await persist_artifact(file_path=file_path, file_content=file_content)
                         continue
 
                     if event_type == "message" and event_data.get("content"):
+                        if runtime_phase is not None and event_data.get("parent_tool_use_id"):
+                            # Child activity proves execution, not facilitator terminal output.
+                            continue
                         content_part = str(event_data["content"])
                         assistant_parts.append(content_part)
-                        if not (implementer_cli or project_cli):
+                        if not (implementer_cli or project_cli or runtime_phase is not None):
                             await publish_event(message_created_event(content_part))
                         continue
 
@@ -1123,6 +1246,40 @@ async def execute_cli_run(
             denied_question = isinstance(denials, list) and any(
                 isinstance(item, dict) and item.get("tool_name") == "AskUserQuestion" for item in denials
             )
+            if workflow_input is not None and analysis_phase and exit_code == 0 and not result_is_error and has_result:
+                # This physical invocation can only produce an analysis, never dependent output.
+                streamed_analysis, streamed_output = split_analysis("\n".join(assistant_parts))
+                final_analysis, final_output = split_analysis(result_text if isinstance(result_text, str) else "")
+                analysis = streamed_analysis or final_analysis
+                after = await asyncio.to_thread(
+                    workspace_files, workspace, skip_dirs={MATERIALS_DIR},
+                    max_entries=app_state.settings.artifact_scan_max_entries,
+                )
+                if (analysis is None or assistant_parts and streamed_analysis is None
+                        or streamed_output or final_output or not observed_session_id
+                        or question_before_analysis or pending_writes or files_before.truncated
+                        or after.truncated or after != files_before
+                        or streamed_analysis is not None and final_analysis is not None and streamed_analysis != final_analysis):
+                    raise AnalysisFailure("No valid preceding analysis")
+                async with app_state.database.session() as session:
+                    await save_analysis(session, run_id, analysis)
+                    await session.commit()
+                async with app_state.database.session() as session:
+                    inputs, committed = await committed_preparation(session, run_id)
+                if committed is None:
+                    raise AnalysisFailure("Committed analysis unavailable")
+                assistant_parts.clear()
+                content = planning_instruction(inputs, committed)
+                resume_session_id = observed_session_id
+                analysis_phase = False
+                continue
+            if workflow_input is not None and not analysis_phase and has_result and not result_is_error and exit_code == 0:
+                async with app_state.database.session() as session:
+                    _, committed = await committed_preparation(session, run_id)
+                if committed is None:
+                    raise AnalysisFailure("Analysis is stale")
+                if "CORETEAMS_ANALYSIS" in str(result_text) or any("CORETEAMS_ANALYSIS" in part for part in assistant_parts):
+                    raise AnalysisFailure("Analysis in planning turn")
             project_question_pending = project_cli and (bool(unresolved_question_calls) or denied_question)
             if project_question_pending:
                 assistant_parts.clear()
@@ -1131,6 +1288,39 @@ async def execute_cli_run(
                 error_code = "claude_session_state_uncertain"
             elif exit_code == 0 and not result_is_error:
                 run_status = "completed"
+                if runtime_phase is not None:
+                    streamed = "\n".join(assistant_parts).strip()
+                    final_text = result_text.strip() if isinstance(result_text, str) else ""
+                    workflow_output = final_text or streamed
+                    if (denied_question or runtime_phase != "result" and streamed and final_text and streamed != final_text
+                            or runtime_phase == "result" and any("CORETEAMS_" in value for value in (streamed, final_text))):
+                        raise AnalysisFailure("Conflicting workflow terminal output")
+                    if runtime_phase != "result":
+                        after = await asyncio.to_thread(
+                            workspace_files, workspace, skip_dirs={MATERIALS_DIR},
+                            max_entries=app_state.settings.artifact_scan_max_entries,
+                        )
+                        if pending_writes or files_before.truncated or after.truncated or after != files_before:
+                            raise AnalysisFailure("Workflow phase changed workspace")
+                    else:
+                        after = await asyncio.to_thread(
+                            workspace_files, workspace, skip_dirs={MATERIALS_DIR},
+                            max_entries=app_state.settings.artifact_scan_max_entries,
+                        )
+                        canonical_path = f"coreteams/{runtime_snapshot['stageId']}.md"
+                        changed_paths = {path for path in set(files_before) | set(after) if files_before.get(path) != after.get(path)}
+                        if files_before.truncated or after.truncated or changed_paths - {canonical_path}:
+                            raise AnalysisFailure("Unexpected workflow result file change")
+                        for file_path, file_content in pending_writes:
+                            await persist_artifact(file_path=file_path, file_content=file_content)
+                        await persist_changed_files()
+                        review_evidence = await review_result(
+                            app_state, run_id, start=start_claude, output=process_output,
+                            wait=wait_process, stop=stop_process, parse=parse_event, assignment=assignment,
+                            writer_session_id=observed_session_id, usage=usage,
+                        )
+                    assistant_parts.clear()
+                    break
                 if project_question_pending:
                     if observed_session_id is None:
                         run_status, error_code = "failed", "runner_question_unavailable"
@@ -1179,6 +1369,11 @@ async def execute_cli_run(
                     answered_questions += (answer["question"],)
                     resume_session_id = observed_session_id
                     content = cli_answer_prompt(answer)
+                    if workflow_input is not None:
+                        async with app_state.database.session() as session:
+                            inputs, _ = await committed_preparation(session, run_id)
+                        content = analysis_instruction(inputs)
+                        analysis_phase = True
                     continue
                 final_text = result_text.strip() if isinstance(result_text, str) else ""
                 output = final_text or "\n".join(assistant_parts).strip()
@@ -1203,7 +1398,8 @@ async def execute_cli_run(
                         async with app_state.database.session() as session:
                             link = await session.get(ProjectRun, run_id)
                             link.confirmed_answer = {
-                                **(link.confirmed_answer or {}), "facilitatorPlan": prepared.model_dump(),
+                                **(link.confirmed_answer or {}), "facilitatorPlan": plan_snapshot(prepared),
+                                **({"planAnalysisId": link.confirmed_answer["analysisId"]} if workflow_input is not None else {}),
                             }
                             await session.commit()
                         await publish_event(message_created_event(prepared.summary))
@@ -1250,6 +1446,8 @@ async def execute_cli_run(
                         )
                     ) or "claude_cli_failed"
             break
+    except AnalysisFailure:
+        run_status, error_code = "failed", "workflow_phase_invalid" if runtime_phase is not None else "preliminary_analysis_failed"
     except WorkspaceError:
         run_status = "failed"
         error_code = (
@@ -1273,7 +1471,13 @@ async def execute_cli_run(
         run_status = "failed"
         error_code = "claude_request_failed"
     finally:
-        if preparation_stages is not None or implementer_cli and any(CLI_QUESTION_MARKER in part for part in assistant_parts):
+        if workflow_input is not None and run_status == "failed" and error_code == "claude_cli_failed":
+            async with app_state.database.session() as session:
+                link = await session.get(ProjectRun, run_id)
+                link.confirmed_answer = {**(link.confirmed_answer or {}), "analysisFailureCause": error_code}
+                await session.commit()
+            error_code = "preliminary_analysis_failed"
+        if runtime_phase is not None or preparation_stages is not None or implementer_cli and any(CLI_QUESTION_MARKER in part for part in assistant_parts):
             assistant_parts.clear()
         await stop_process(process)
         if stderr_task is not None:
@@ -1294,6 +1498,8 @@ async def execute_cli_run(
     if terminal_error is not None:
         raise terminal_error
 
+    for event in workflow_public_events:
+        await deliver_event(event)
     await deliver_event(terminal_event)
 
 
@@ -1908,7 +2114,7 @@ def create_app(
     async def product_error(request: Request, error: ProductError) -> JSONResponse:
         del request
         # Код — на верхнем уровне тела, как ждёт клиент контракта V2.
-        return JSONResponse({"code": error.code, "detail": error.message}, status_code=error.status_code)
+        return JSONResponse({"code": error.code, "detail": error.message, **(error.details or {})}, status_code=error.status_code)
 
     if selected_settings.executor == "runner":
         selected_settings.runner_transport_db.parent.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,6 @@
 import { parseRun, parseApproval, type Artifact, type OutputFormat, type Run, type Project } from "./domain.ts";
+import { parseTeam, type Team, type TeamOperation } from "./team.ts";
+import { parseWorkflow, type WorkflowState, type WorkflowOperation } from "./workflow.ts";
 import type { EventName, Fields } from "./journey.ts";
 import { parseSkillReceipt, skillRoute, type SkillReceipt, type SkillRules, type SkillTarget } from "./csvSkill.ts";
 import { parseImplementerSkillReceipt, type ImplementerSkillReceipt } from "./implementerSkill.ts";
@@ -149,7 +151,10 @@ export class CtfApi {
     return parseCapabilities(await this.request("capabilities"));
   }
   async create(body: Record<string, unknown>, key: string): Promise<string> {
-    const v = await this.request("projects", body, key);
+    // New projects are strict; pending start bytes also contain Run-only fields.
+    const creation = body.workflowVersion === 2
+      ? Object.fromEntries(Object.entries(body).filter(([field]) => !["stageId", "files", "fileIds", "facilitationRunId"].includes(field))) : body;
+    const v = await this.request("projects", creation, key);
     if (!v || typeof v !== "object" || !("id" in v) || typeof v.id !== "string" || !v.id)
       throw new Error("Сервис не подтвердил ID проекта");
     return v.id;
@@ -185,7 +190,21 @@ export class CtfApi {
     body?: Record<string, unknown>,
     key?: string,
   ): Promise<Run> {
-    return parseRun(await this.request(route, body, key));
+    const requestBody = body?.workflowVersion === 2
+      ? Object.fromEntries(Object.entries(body).filter(([field]) => field !== "files")) : body;
+    return parseRun(await this.request(route, requestBody, key));
+  }
+  async team(projectId: string): Promise<Team> {
+    return parseTeam(await this.request(`projects/${encodeURIComponent(projectId)}/team`));
+  }
+  async addTeamAgent(projectId: string, operation: TeamOperation): Promise<Team> {
+    return parseTeam(await this.request(`projects/${encodeURIComponent(projectId)}/team/agents`, operation, operation.requestId));
+  }
+  async workflow(projectId: string): Promise<WorkflowState> {
+    return parseWorkflow(await this.request(`projects/${encodeURIComponent(projectId)}/workflow`));
+  }
+  async workflowAction(projectId: string, operation: WorkflowOperation): Promise<WorkflowState> {
+    return parseWorkflow(await this.request(`projects/${encodeURIComponent(projectId)}/workflow/actions`, operation.body, operation.id));
   }
   async approve(route: string, body: Record<string, unknown>, key: string, artifact: Artifact) {
     return parseApproval(await this.request(route, body, key), artifact);

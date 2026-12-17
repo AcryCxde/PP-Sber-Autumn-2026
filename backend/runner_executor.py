@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import json
 import logging
 import sqlite3
 import time
@@ -31,7 +32,15 @@ from backend.harness_estimate import catch_up
 from backend.containers import ContainerError, ContainerManager
 from backend.models import Artifact, ArtifactExport, Event, ProductRun, Project, ProjectRun
 from backend.projects import open_questions, previous_stage_answers, question_key
-from backend.product_facilitation import FACILITATION_STAGE, parse_plan_frame
+from backend.product_facilitation import FACILITATION_STAGE, parse_plan_frame, plan_snapshot
+from backend.product import parse_cli_question
+from backend.product_research import prepare_app_research
+from backend.product_team import observe_runtime_event
+from backend.workflow_review_runtime import accept_options, prepare_team, runtime_agent_refs, runner_team_observation, contribution_instruction
+from backend.product_workflow import (
+    AnalysisFailure, analysis_instruction, committed_preparation, complete_workflow_phase,
+    phase_instruction, planning_instruction, save_analysis, split_analysis, workflow_runtime_context,
+)
 from backend.materials import conversation_materials, materials_note
 from backend.public_events import PUBLIC_AGENT_ROLES, message_created_event, question_asked_event
 from backend.repository import (
@@ -52,6 +61,46 @@ class RunnerRunError(RuntimeError):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+class RunnerContributions:
+    """Private evidence fold: never trust a frame without its pinned call lifecycle."""
+
+    def __init__(self, names: set[str]):
+        self.names = names
+        self.runtime: str | None = None
+        self.available: set[str] = set()
+        self.calls: dict[str, tuple[str, str]] = {}
+        self.returned: dict[str, str] = {}
+
+    def observe(self, payload: dict[str, Any]) -> None:
+        kind = payload["kind"]
+        if kind == "inventory":
+            if self.runtime != payload["runtimeId"]:
+                self.calls.clear()
+                self.returned.clear()
+            self.runtime = payload["runtimeId"]
+            self.available = self.names.intersection(payload["agents"])
+            return
+        call, name = payload["callId"], payload["agentName"]
+        if payload["runtimeId"] != self.runtime or name not in self.available:
+            return
+        previous = self.calls.get(call)
+        if kind == "sent" and previous is None and len(self.calls) < 256:
+            self.calls[call] = (name, "sent")
+        elif kind == "started" and previous == (name, "sent"):
+            self.calls[call] = (name, "started")
+        elif kind in {"returned", "failed"} and previous == (name, "started"):
+            self.calls[call] = (name, kind)
+
+    def contribute(self, payload: dict[str, Any]) -> None:
+        call, name = payload["callId"], payload["agentName"]
+        if (payload["runtimeId"] != self.runtime or name not in self.available
+                or self.calls.get(call) != (name, "returned") or call in self.returned):
+            return
+        self.returned[call] = "CORETEAMS_CONTRIBUTION " + json.dumps(
+            payload["contribution"], ensure_ascii=False,
+        )
 
 
 def session_marker(project: str) -> str:
@@ -95,6 +144,12 @@ async def run_via_runner(
     keep_transport_run = False
     terminal_error: BaseException | None = None
     preparation_stages: list[dict[str, str]] | None = None
+    workflow_input = None
+    runtime_phase: str | None = None
+    workflow_output: str | None = None
+    workflow_public_events: list[Event] = []
+    trusted_agent_refs: list[dict[str, Any]] = []
+    contributions = RunnerContributions(set())
 
     async def publish(event_data: dict[str, Any]) -> Event:
         async with database.session() as session:
@@ -174,17 +229,46 @@ async def run_via_runner(
 
     async def finalize() -> Event:
         async with database.session() as session:
+            assistant_content = "\n\n".join(parts).strip() or None
+            final_status, final_error = run_status, error_code
+            if runtime_phase is not None and run_status == "completed":
+                try:
+                    if runtime_phase == "options":
+                        await accept_options(session, run_id, contributions.returned)
+                    await complete_workflow_phase(session, run_id, workflow_output or "")
+                except AnalysisFailure:
+                    await session.rollback()
+                    final_status, final_error = "failed", "workflow_phase_invalid"
+                else:
+                    if runtime_phase == "result" and workflow_output:
+                        workflow_public_events.append(await append_event(
+                            session, run_id, message_created_event(workflow_output), commit=False,
+                        ))
+                        assistant_content = workflow_output
             finalization = await finalize_run(
                 session, run_id,
-                assistant_content="\n\n".join(parts).strip() or None,
-                status=run_status,
+                assistant_content=assistant_content,
+                status=final_status,
                 exit_code=None,
-                session_id=session_marker(project) if run_status == "completed" else None,
+                session_id=session_marker(project) if final_status == "completed" else None,
                 duration_ms=usage.get("duration_ms"),
                 cost_usd=usage.get("cost_usd"),
                 turns=usage.get("num_turns"),
-                error_code=error_code,
+                error_code=final_error,
+                commit=runtime_phase is None,
             )
+            if runtime_phase is not None:
+                if run_status == "completed" and finalization.status != "completed":
+                    final_status, final_error = finalization.status, finalization.terminal_event.payload.get("error_code")
+                    await session.rollback()
+                    workflow_public_events.clear()
+                    finalization = await finalize_run(
+                        session, run_id, assistant_content=None, status=final_status,
+                        exit_code=None, session_id=session_marker(project) if final_status == "completed" else None,
+                        duration_ms=usage.get("duration_ms"), cost_usd=usage.get("cost_usd"),
+                        turns=usage.get("num_turns"), error_code=final_error, commit=False,
+                    )
+                await session.commit()
         # Diagnostic delivery can lag terminal; admin detail also catches up receipts.
         try:
             snapshots = await asyncio.to_thread(transport.diagnostic_snapshots, run_id)
@@ -208,11 +292,26 @@ async def run_via_runner(
                 .join(ProjectRun, ProjectRun.product_run_id == ProductRun.id)
                 .where(ProjectRun.run_id == run_id)
             )
+            runtime_context = await workflow_runtime_context(session, run_id)
+            if runtime_context is not None:
+                runtime_phase, runtime_snapshot = runtime_context
+                if runtime_phase == "result" and (not runtime_snapshot.get("selection") or not runtime_snapshot.get("clarifications")):
+                    raise AnalysisFailure("Result requires an explicit confirmed decision")
+                content = phase_instruction(runtime_phase, runtime_snapshot)
+                definitions = await prepare_team(session, run_id, runtime_phase)
+                trusted_agent_refs = await runtime_agent_refs(session, run_id, set(definitions))
+                contributions = RunnerContributions({ref["runtimeName"] for ref in trusted_agent_refs})
+                if runtime_phase == "options":
+                    content += contribution_instruction()
+                await session.commit()
             if product is not None and product.stage_id == FACILITATION_STAGE:
                 project_row = await session.get(Project, product.project_id)
                 if project_row is not None and (project_row.product or {}).get("workflow") == "facilitated":
                     preparation_stages = project_row.product["stages"]
-            if product is not None and product.output_format == "docx":
+                    workflow_input = product.workflow_input if project_row.workflow_version == 2 else None
+                    if project_row.workflow_version == 2 and workflow_input is None:
+                        raise AnalysisFailure("Missing preparation input")
+            if product is not None and product.output_format == "docx" and runtime_phase not in {"understand", "options"}:
                 if not app_state.settings.runner_docx_export_enabled:
                     raise RunnerRunError("output_format_unavailable")
                 project_row = await session.get(Project, product.project_id)
@@ -229,15 +328,27 @@ async def run_via_runner(
                         "generator": "coreteams-docx-node-v1",
                     }
         await manager.ensure_running(project, run_id=run_id)
+        if runtime_phase is not None:
+            deadline = time.monotonic() + app_state.settings.runner_connect_timeout_seconds
+            while not manager.bridge.is_connected(project):
+                if time.monotonic() >= deadline:
+                    raise RunnerRunError("runner_preparation_unavailable")
+                await asyncio.sleep(POLL_SECONDS)
+            if (not manager.bridge.supports(project, "write_business_v1" if runtime_phase == "result" else "read_only_business_v1")
+                    or trusted_agent_refs and not manager.bridge.supports(project, "trusted_team_v1")):
+                raise RunnerRunError("runner_preparation_unavailable")
+            if runtime_phase == "result" and product is not None and product.output_format == "docx":
+                raise RunnerRunError("output_format_unavailable")
         if preparation_stages is not None:
             deadline = time.monotonic() + app_state.settings.runner_connect_timeout_seconds
             while not manager.bridge.is_connected(project):
                 if time.monotonic() >= deadline:
                     raise RunnerRunError("runner_preparation_unavailable")
                 await asyncio.sleep(POLL_SECONDS)
-            if not manager.bridge.supports(project, "read_only_preparation_v1"):
+            if (not manager.bridge.supports(project, "read_only_preparation_v1")
+                    or workflow_input is not None and not manager.bridge.supports(project, "separated_preparation_v1")):
                 raise RunnerRunError("runner_preparation_unavailable")
-        if product is not None and product.output_format == "docx":
+        if product is not None and product.output_format == "docx" and runtime_phase not in {"understand", "options"}:
             deadline = time.monotonic() + app_state.settings.runner_connect_timeout_seconds
             while not manager.bridge.is_connected(project):
                 if time.monotonic() >= deadline:
@@ -272,7 +383,25 @@ async def run_via_runner(
                 previous_answers = {
                     key: item["answer"] for key, item in (await previous_stage_answers(session, link)).items()
                 }
-        if preparation_stages is not None and link is not None and link.kind == "answer" and (
+        if runtime_phase is not None:
+            if active is not None:
+                raise AnalysisFailure("Workflow phase cannot resume a native fork")
+            accepted_answer = None
+        if workflow_input is not None:
+            # terminal_question_v1 answers are accepted by the API, not sent to an SDK fork.
+            if active is not None:
+                raise RunnerRunError("runner_question_unavailable")
+            if link is not None and link.kind == "answer":
+                if not accepted_answer or accepted_answer.get("questionProtocol") != "terminal_question_v1":
+                    raise RunnerRunError("runner_question_unavailable")
+                if accepted_answer.get("accepted") is not True:
+                    raise RunnerRunError("runner_question_unavailable")
+            accepted_answer = None
+            await prepare_app_research(app_state, run_id)
+            async with database.session() as session:
+                inputs, _ = await committed_preparation(session, run_id)
+            content = analysis_instruction(inputs)
+        if workflow_input is None and preparation_stages is not None and link is not None and link.kind == "answer" and (
             accepted_answer is None or not accepted_answer.get("transportRunId")
             or not accepted_answer.get("transportQuestionId")
         ):
@@ -311,7 +440,10 @@ async def run_via_runner(
             transport.message(
                 project, transport_run, run_id, content + materials_note(materials),
                 output=output_spec, backend_run_id=run_id,
-                tool_policy="read_only_preparation" if preparation_stages is not None else None,
+                tool_policy=("write_business" if runtime_phase == "result" else "read_only_business") if runtime_phase is not None
+                    else "analysis_only" if workflow_input is not None else "read_only_preparation" if preparation_stages is not None else None,
+                **({"business_output_path": f"coreteams/{runtime_snapshot['stageId']}.md"} if runtime_phase == "result" else {}),
+                **({"trusted_agents": trusted_agent_refs} if trusted_agent_refs else {}),
             )
 
         # A linked backend attempt can start or continue a single physical runner run.
@@ -325,6 +457,7 @@ async def run_via_runner(
 
         manager.relaying.add(transport_run)
         done = False
+        analysis_phase = workflow_input is not None
         repeated_questions = 0
         pending_messages: list[dict[str, Any]] = []
         while not done:
@@ -332,15 +465,24 @@ async def run_via_runner(
                 after_seq = event["seq"]
                 manager.touch(project)
                 kind, payload = event["type"], event["payload"]
-                if kind == "message.created" and payload["text"].strip():
+                if kind == "team.observed" and runtime_phase is not None and trusted_agent_refs:
+                    contributions.observe(payload)
+                    async with database.session() as session:
+                        await observe_runtime_event(session, run_id, runner_team_observation(payload))
+                        await session.commit()
+                elif kind == "team.contribution" and runtime_phase == "options" and trusted_agent_refs:
+                    contributions.contribute(payload)
+                elif kind == "message.created" and runtime_phase is not None and payload.get("role_id") is not None:
+                    continue  # older runners must not mix child text with the root terminal frame
+                elif kind == "message.created" and payload["text"].strip():
                     parts.append(payload["text"].strip())
                     role = payload.get("role_id")
                     message = message_created_event(parts[-1], role=role if role in PUBLIC_AGENT_ROLES else "claude")
-                    if classic_project or preparation_stages is not None:
+                    if classic_project or preparation_stages is not None or runtime_phase is not None:
                         pending_messages.append(message)
                     else:
                         await publish(message)
-                elif (preparation_stages is None and kind in {"role.started", "role.completed"}
+                elif (runtime_phase is None and preparation_stages is None and kind in {"role.started", "role.completed"}
                       and payload.get("role_id") in PUBLIC_AGENT_ROLES):
                     await publish({
                         "type": "agent.progress",
@@ -349,6 +491,10 @@ async def run_via_runner(
                         **({"outcome": payload.get("outcome")} if kind == "role.completed" else {}),
                     })
                 elif kind == "artifact.created":
+                    if runtime_phase is not None and (
+                        runtime_phase != "result" or payload["path"] != f"coreteams/{runtime_snapshot['stageId']}.md"
+                    ):
+                        raise AnalysisFailure("Artifact outside canonical result phase")
                     if preparation_stages is not None:
                         raise RunnerRunError("facilitator_plan_invalid")
                     await save_artifact(payload)
@@ -366,6 +512,10 @@ async def run_via_runner(
                             question_key(item["question"]): item["answer"] for item in accepted_answer["items"]
                         })
                 elif kind == "facilitator.question":
+                    if runtime_phase is not None:
+                        raise AnalysisFailure("Native fork forbidden in workflow phase")
+                    if workflow_input is not None:
+                        raise AnalysisFailure("Native fork forbidden in terminal question protocol")
                     if preparation_stages is not None:
                         if (len(payload["questions"]) != 1
                                 or question_key(payload["questions"][0]["text"]) in previous_answers):
@@ -374,7 +524,10 @@ async def run_via_runner(
                         parts.clear()
                         async with database.session() as session:
                             await session.execute(update(ProjectRun).where(ProjectRun.run_id == run_id).values(
-                                confirmed_answer={**(accepted_answer or {}), "askedTransportQuestionId": payload["question_id"]},
+                                confirmed_answer={
+                                    **((await session.get(ProjectRun, run_id)).confirmed_answer or {}),
+                                    "askedTransportQuestionId": payload["question_id"],
+                                },
                             ))
                             await session.commit()
                     if classic_project:
@@ -407,18 +560,80 @@ async def run_via_runner(
                     await publish(question_asked_event(payload["questions"]))
                     run_status, keep_transport_run, done = "completed", True, True
                 elif kind == "run.completed":
+                    if runtime_phase is not None:
+                        workflow_output = "\n".join(parts).strip()
+                        if runtime_phase == "result" and "CORETEAMS_" in workflow_output:
+                            raise AnalysisFailure("Control frame in result phase")
+                        parts.clear()
+                        pending_messages.clear()
+                        run_status, done = "completed", True
+                        break
                     if agent_led and parts and any(
                         question_key(text) not in previous_answers for text in open_questions(parts[-1])
                     ):
                         raise RunnerRunError("runner_question_unavailable")
                     if preparation_stages is not None:
+                        if workflow_input is not None and analysis_phase:
+                            analysis, remainder = split_analysis("\n".join(parts))
+                            if analysis is None or remainder:
+                                raise AnalysisFailure("Analysis-only turn returned dependent output")
+                            async with database.session() as session:
+                                await save_analysis(session, run_id, analysis)
+                                await session.commit()
+                            async with database.session() as session:
+                                inputs, committed = await committed_preparation(session, run_id)
+                            if committed is None:
+                                raise AnalysisFailure("Committed analysis unavailable")
+                            parts.clear()
+                            pending_messages.clear()
+                            manager.relaying.discard(transport_run)
+                            transport_run = str(uuid4())
+                            # Only terminal transport runs can be followed by a new message.
+                            # No abandon/fake fork is involved in this transition.
+                            transport.message(
+                                project, transport_run, transport_run, planning_instruction(inputs, committed),
+                                backend_run_id=run_id, tool_policy="analysis_only",
+                            )
+                            async with database.session() as session:
+                                current = await session.get(ProjectRun, run_id)
+                                current.confirmed_answer = {
+                                    **(current.confirmed_answer or {}), "planningTransportRunId": transport_run,
+                                }
+                                await session.commit()
+                            manager.relaying.add(transport_run)
+                            after_seq = 0
+                            analysis_phase = False
+                            break
+                        if workflow_input is not None:
+                            async with database.session() as session:
+                                _, committed = await committed_preparation(session, run_id)
+                            if committed is None:
+                                raise AnalysisFailure("Analysis is stale")
+                            if any("CORETEAMS_ANALYSIS" in part for part in parts):
+                                raise AnalysisFailure("Analysis in planning turn")
+                            question = parse_cli_question("\n".join(parts))
+                            if question is not None:
+                                if question_key(question["text"]) in previous_answers:
+                                    raise RunnerRunError("runner_question_unavailable")
+                                async with database.session() as session:
+                                    current = await session.get(ProjectRun, run_id)
+                                    current.confirmed_answer = {
+                                        **(current.confirmed_answer or {}), "questionProtocol": "terminal_question_v1",
+                                        "questionAnalysisId": committed.id,
+                                    }
+                                    await session.commit()
+                                await publish(question_asked_event([question]))
+                                parts.clear()
+                                run_status, done = "completed", True
+                                break
                         prepared = parse_plan_frame("\n".join(parts), preparation_stages)
                         if prepared is None:
                             raise RunnerRunError("facilitator_plan_invalid")
                         async with database.session() as session:
                             current = await session.get(ProjectRun, run_id)
                             current.confirmed_answer = {
-                                **(current.confirmed_answer or {}), "facilitatorPlan": prepared.model_dump(),
+                                **(current.confirmed_answer or {}), "facilitatorPlan": plan_snapshot(prepared),
+                                **({"planAnalysisId": current.confirmed_answer["analysisId"]} if workflow_input is not None else {}),
                             }
                             await session.commit()
                         await publish(message_created_event(prepared.summary))
@@ -429,6 +644,12 @@ async def run_via_runner(
                     run_status, done = "completed", True
                 elif kind == "run.failed":
                     run_status, error_code, done = "failed", f"runner_{payload['code']}", True
+                    if workflow_input is not None:
+                        async with database.session() as session:
+                            current = await session.get(ProjectRun, run_id)
+                            current.confirmed_answer = {**(current.confirmed_answer or {}), "analysisFailureCause": error_code}
+                            await session.commit()
+                        error_code = "preliminary_analysis_failed"
                 elif kind == "run.outcome_unknown":
                     run_status, error_code, done = "outcome_unknown", payload["code"], True
                 if done:
@@ -484,6 +705,8 @@ async def run_via_runner(
                 )
                 session.add(relation)
                 await session.commit()
+    except AnalysisFailure:
+        run_status, error_code = "failed", "workflow_phase_invalid" if runtime_phase is not None else "preliminary_analysis_failed"
     except (RunnerRunError, ContainerError) as error:
         run_status, error_code = "failed", str(error)
     except TransportError as error:
@@ -503,10 +726,12 @@ async def run_via_runner(
                     transport.abandon(project, transport_run, error_code or "gateway_failed")
                 except TransportError:
                     pass
-        if preparation_stages is not None:
+        if preparation_stages is not None or runtime_phase is not None:
             parts.clear()
         terminal_event = await asyncio.shield(finalize())
 
     if terminal_error is not None:
         raise terminal_error
+    for event in workflow_public_events:
+        await deliver_event(event)
     await deliver_event(terminal_event)

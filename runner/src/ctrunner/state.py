@@ -60,6 +60,10 @@ def _cmd_json(cmd: MessageCmd) -> dict[str, JsonValue]:
         doc["input_files"] = list(cmd.input_files)
     if cmd.tool_policy is not None:
         doc["tool_policy"] = cmd.tool_policy
+    if cmd.business_output_path is not None:
+        doc["business_output_path"] = cmd.business_output_path
+    if cmd.trusted_agents:
+        doc["trusted_agents"] = [agent.to_json() for agent in cmd.trusted_agents]
     if cmd.output is not None:
         doc["output"] = {
             "format": cmd.output.format,

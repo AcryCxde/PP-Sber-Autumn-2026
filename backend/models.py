@@ -531,6 +531,10 @@ class Project(Base):
     # У проектов прежнего интерфейса оба поля пустые.
     client_project_id: Mapped[str | None] = mapped_column(String(64))
     product: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    # Immutable opt-in at project creation; null preserves historical behavior.
+    workflow_version: Mapped[int | None] = mapped_column(Integer)
+    workflow_state: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+    team_state: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
     deleted: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -611,6 +615,9 @@ class ProductRun(Base):
     request_hash: Mapped[str] = mapped_column(String(64))
     # Server ProjectFile IDs selected for this chain; null preserves legacy all-files behavior.
     file_ids: Mapped[list[str] | None] = mapped_column(JSON)
+    # Server-owned immutable brief and exact selected material versions for preparation.
+    workflow_input: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+    workflow_phase: Mapped[str | None] = mapped_column(String(20))
     output_format: Mapped[str] = mapped_column(String(10), default="md")
     stage_id: Mapped[str] = mapped_column(String(64))
     parent_run_id: Mapped[str | None] = mapped_column(String(36))
@@ -619,6 +626,20 @@ class ProductRun(Base):
         DateTime(timezone=True),
         default=utc_now,
     )
+
+
+class WorkflowAction(Base):
+    """Immutable response and body fingerprint, serialized with the project root."""
+
+    __tablename__ = "workflow_actions"
+    __table_args__ = (UniqueConstraint("project_id", "client_request_id", name="uq_workflow_actions_key"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    client_request_id: Mapped[str] = mapped_column(String(64))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    response: Mapped[dict[str, Any]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
 class ArtifactApproval(Base):

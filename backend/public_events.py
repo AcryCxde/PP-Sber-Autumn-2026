@@ -48,6 +48,8 @@ SAFE_FAILURE_CODES = {
     "claude_session_mismatch",
     "claude_session_unavailable",
     "result_error",
+    "runner_preparation_unavailable",
+    "workflow_phase_invalid",
 }
 SAFE_UNKNOWN_CODES = {
     "ai_model_interrupted",

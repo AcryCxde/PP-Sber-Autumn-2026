@@ -65,6 +65,11 @@ from backend.product_facilitation import (
     FACILITATION_STAGE, MAX_PREPARATION_RETRIES, PREPARATION_ERRORS,
     brief_fields, preparation_prompt,
 )
+from backend.product_team import register_project_text
+from backend.product_workflow import analysis_instruction, preparation_input
+from backend.api.product_workflow import router as workflow_router
+from backend.api.product_team import router as team_router
+from backend.product_research import availability as research_availability
 from backend.product_exports import (
     DOCX_CONCURRENCY, DOCX_MIME, DOCX_RESPONSE_TIMEOUT_SECONDS,
     DOCX_CLEANUP_TIMEOUT_SECONDS, SourceSnapshot, docx_available, generate_docx, html_document,
@@ -77,6 +82,8 @@ from backend.storage import StorageError
 
 
 router = APIRouter(prefix="/api/v2", tags=["product"])
+router.include_router(workflow_router)
+router.include_router(team_router)
 
 IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key", max_length=64)]
 STAGE_ID = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
@@ -90,6 +97,7 @@ class StageBody(BaseModel):
     id: str = Field(pattern=STAGE_ID)
     title: str = Field(max_length=200)
     goal: str = Field(max_length=1000)
+    purpose: Literal["understand", "options", "result", "additional"] | None = None
 
 
 class PlanBody(BaseModel):
@@ -107,6 +115,9 @@ class PlanBody(BaseModel):
     teamNote: str = Field(max_length=3000)
     outputFormat: OutputFormat = "md"
     workflow: Literal["facilitated"] | None = None
+    workflowVersion: Literal[2] | None = None
+    persona: Literal["decision_owner", "implementer"] | None = None
+    sourcePolicy: Literal["public_allowed", "materials_only"] | None = None
     stages: list[StageBody] = Field(min_length=1, max_length=12)
 
     @field_validator("stages")
@@ -120,6 +131,12 @@ class PlanBody(BaseModel):
         result = self.model_dump(exclude={"clientProjectId"})
         if self.workflow is None:
             result.pop("workflow", None)
+        for key in ("workflowVersion", "persona", "sourcePolicy"):
+            if result[key] is None:
+                result.pop(key)
+        for stage in result["stages"]:
+            if stage["purpose"] is None:
+                stage.pop("purpose")
         return result
 
 
@@ -158,6 +175,15 @@ def parse(model: type[BaseModel], body: dict[str, Any]) -> Any:
     ):
         raise ProductError(422, "invalid_output_format", "Неподдерживаемый формат результата")
     try:
+        if issubclass(model, PlanBody) and body.get("workflowVersion") is not None:
+            if set(body) - set(model.model_fields):
+                raise ProductError(422, "invalid_request", "Неизвестные поля нового процесса")
+            stages = body.get("stages")
+            if isinstance(stages, list) and any(
+                isinstance(stage, dict) and set(stage) - set(StageBody.model_fields) for stage in stages
+            ):
+                raise ProductError(422, "invalid_request", "Неизвестные поля этапа")
+            return model.model_validate(body, strict=True)
         return model.model_validate(body)
     except ValidationError as error:
         raise ProductError(422, "invalid_request", error.errors()[0]["msg"]) from None
@@ -336,7 +362,23 @@ async def capabilities(request: Request) -> dict[str, Any]:
         },
         "downloadFormats": {"html": True, "md": True, "docx": docx_available(settings)},
         "defaultDownloadFormat": "html",
+        # Configuration only, not a probe or evidence of any successful page read.
+        # Project source policy/approved queries are enforced at preparation time.
+        "research": research_availability(
+            settings.product_research_enabled,
+            getattr(request.app.state, "product_research_adapter", None),
+            "public_allowed",
+        ).model_dump(),
     }
+
+
+def register_plan_team(project: Project, plan: PlanBody, *, request_id: str) -> None:
+    # Each field remains a separate input: don't splice fragments into directives.
+    for field in ("goal", "context"):
+        register_project_text(project, text=getattr(plan, field), request_id=f"{request_id}:{field}", source="brief")
+    for index, value in enumerate(plan.answers):
+        register_project_text(project, text=value, request_id=f"{request_id}:answer:{index}", source="answer")
+    register_project_text(project, text=plan.teamNote, request_id=request_id + ":team", source="team_note")
 
 
 @router.post("/projects", status_code=status.HTTP_201_CREATED)
@@ -349,6 +391,12 @@ async def create_project(
     del idempotency_key  # повтор распознаётся по clientProjectId
     plan = parse(PlanBody, body)
     check_roles(plan.team)
+    if plan.workflowVersion is not None and (
+        plan.workflow != "facilitated" or plan.persona is None or plan.sourcePolicy is None
+    ):
+        raise ProductError(422, "invalid_request", "Нужны процесс, персона и политика источников")
+    if plan.workflowVersion is None and (plan.persona is not None or plan.sourcePolicy is not None):
+        raise ProductError(422, "invalid_request", "Персона и политика требуют workflowVersion")
     if plan.workflow == "facilitated" and any(stage.id == FACILITATION_STAGE for stage in plan.stages):
         raise ProductError(422, "unknown_stage", "facilitation зарезервирован для подготовки")
     query = select(Project.id).where(
@@ -365,12 +413,15 @@ async def create_project(
         conversation_id=conversation.id,
         client_project_id=plan.clientProjectId,
         product=plan.plan(),
+        workflow_version=plan.workflowVersion,
         name=plan.title.strip()[:120],
         problem=plan.goal,
         context=plan.context,
     )
     session.add(project)
     try:
+        await session.flush()
+        register_plan_team(project, plan, request_id="create:" + plan.clientProjectId)
         await session.commit()
     except IntegrityError:
         await session.rollback()
@@ -472,6 +523,10 @@ async def create_run(
     if await session.scalar(select(User.ai_frozen).where(User.id == user.id)):
         raise ProductError(403, "ai_access_frozen", "AI-доступ временно приостановлен.")
     run = parse(RunBody, body)
+    if project.workflow_version == 2 and (run.stageId != FACILITATION_STAGE or run.parentRunId):
+        raise ProductError(409, "workflow_action_required", "Используйте актуальное действие поэтапного процесса")
+    if run.workflowVersion != project.workflow_version:
+        raise ProductError(409, "project_mismatch", "Версию процесса нельзя изменить запуском")
     if run.workflow != (project.product or {}).get("workflow"):
         raise ProductError(409, "project_mismatch", "Процесс проекта нельзя изменить запуском")
     source = await rework_source(request, session, project, run) if run.parentRunId else None
@@ -519,11 +574,18 @@ async def create_run(
         )
         kind = "revision"
 
+    if run.parentRunId is None:
+        register_plan_team(project, run, request_id="run:" + key)
+
     product = ProductRun(
         project_id=project.id,
         client_request_id=key,
         request_hash=digest,
         file_ids=sorted(file_ids),
+        workflow_input=(
+            await preparation_input(session, project, sorted(file_ids))
+            if project.workflow_version == 2 and run.stageId == FACILITATION_STAGE else None
+        ),
         output_format=(
             "md" if facilitated and run.stageId == FACILITATION_STAGE
             else (project.product or {}).get("outputFormat", "md") if run.parentRunId else run.outputFormat
@@ -581,6 +643,11 @@ async def prepare_facilitated(
         raise ProductError(422, "unknown_stage", "facilitation зарезервирован для подготовки")
     if (project.product or {}).get("acceptedPreparation"):
         raise ProductError(409, "project_state_conflict", "Проект уже запущен; доработка — отдельным Run")
+    if project.workflow_version == 2 and (
+        run.persona != (project.product or {}).get("persona")
+        or run.sourcePolicy != (project.product or {}).get("sourcePolicy")
+    ):
+        raise ProductError(409, "facilitation_stale", "Персона или политика источников изменились")
     names = await material_names(session, project, run.fileIds)
     if run.stageId == FACILITATION_STAGE:
         if run.facilitationRunId is not None:
@@ -590,7 +657,11 @@ async def prepare_facilitated(
         project.product = plan
         project.name, project.problem, project.context = run.title.strip()[:120], run.goal, run.context
         project.status = "active"
-        return preparation_prompt(plan, names, cli=cli), run.goal.strip()
+        content = (
+            analysis_instruction(await preparation_input(session, project, sorted(filter(None, run.fileIds))))
+            if project.workflow_version == 2 else preparation_prompt(plan, names, cli=cli)
+        )
+        return content, run.goal.strip()
     preparation = workspace.chain(run.facilitationRunId or "")
     if (preparation is None or not preparation.facilitation or workspace.chains[-1] is not preparation
             or preparation.status() != "completed" or preparation.facilitator_plan is None):
@@ -599,9 +670,16 @@ async def prepare_facilitated(
             or (IMPLEMENTER_ROLE in plan["team"]) != (IMPLEMENTER_ROLE in project.product["team"])
             or sorted(filter(None, run.fileIds)) != preparation.product.file_ids):
         raise ProductError(409, "facilitation_stale", "Задача или материалы изменились; повторите подготовку")
-    approved = preparation.facilitator_plan.model_dump()
+    if project.workflow_version == 2:
+        if (preparation.product.workflow_input != await preparation_input(session, project, preparation.product.file_ids or [])
+                or preparation.preliminary_analysis is None
+                or (preparation.links[-1][0].confirmed_answer or {}).get("planAnalysisId") != preparation.preliminary_analysis.id):
+            raise ProductError(409, "facilitation_stale", "Разбор устарел; повторите подготовку")
+    approved = preparation.facilitator_plan.model_dump(exclude_none=True)
     if run.stageId != approved["stages"][0]["id"]:
         raise ProductError(409, "facilitation_stale", "Исполнение должно начинаться с первого согласованного этапа")
+    if project.workflow_version == 2:
+        raise ProductError(409, "workflow_action_required", "Согласуйте план отдельным действием процесса")
     evidence = []
     for link, attempt in preparation.links:
         saved = link.confirmed_answer or {}
@@ -617,6 +695,10 @@ async def prepare_facilitated(
     plan["stages"] = approved["stages"]
     plan["acceptedPreparation"] = {
         "runId": preparation.product.id, "plan": approved, "answers": evidence,
+        **({"analysisId": preparation.preliminary_analysis.id,
+            "analysisRevision": preparation.preliminary_analysis.revision,
+            "inputHash": preparation.preliminary_analysis.inputHash,
+            "workflowVersion": 2, "planHash": request_hash(approved)} if project.workflow_version == 2 else {}),
     }
     project.product = plan
     content = initial_prompt(plan, names, cli_question_protocol=cli)
@@ -747,6 +829,7 @@ async def answer(
     project = await require_project(session, project_id, user)
     # Serialize question validation and replay detection with the immutable link.
     await session.execute(update(Project).where(Project.id == project.id).values(updated_at=Project.updated_at))
+    await session.refresh(project)
     workspace, chain = await require_chain(session, project, run_id)
     for candidate in workspace.chains:
         for link, _ in candidate.links:
@@ -794,6 +877,8 @@ async def answer(
             **saved, "items": [*saved.get("items", []), item],
             "cliAnswers": {**saved.get("cliAnswers", {}), data.questionId: reply},
         }
+        for index, value in enumerate(data.answers.values()):
+            register_project_text(project, text=value, request_id=f"answer:{key}:{index}", source="answer")
         snapshot = chain.snapshot()
         await session.commit()
         return snapshot
@@ -804,6 +889,7 @@ async def answer(
             "questionId": question["id"],
             "transportRunId": chain.links[-1][0].transport_run_id,
             **({"transportQuestionId": saved.get("askedTransportQuestionId")} if chain.facilitation else {}),
+            **({"questionProtocol": saved["questionProtocol"], "accepted": True} if saved.get("questionProtocol") == "terminal_question_v1" else {}),
             "items": [
                 {"question": item["text"], "answer": data.answers[item["text"]].strip().replace("\x00", "\ufffd")}
                 for item in question["questions"]
@@ -816,6 +902,9 @@ async def answer(
                 for item in link.confirmed_answer.get("items", [])
             ) + tuple(item["question"] for item in evidence["items"])
             content = implementer_answer_prompt(evidence["items"])
+    # Persist only user answer values, never model-authored question text.
+    for index, value in enumerate(data.answers.values()):
+        register_project_text(project, text=value, request_id=f"answer:{key}:{index}", source="answer")
     await start(
         request, session, project, chain.product,
         client_request_id=client_request_id,
@@ -852,6 +941,12 @@ async def retry_run(
         return chain.snapshot()
     last = chain.last
     retryable = RETRYABLE_MODEL_ERRORS | (PREPARATION_ERRORS if chain.facilitation else frozenset())
+    if chain.product.workflow_phase:
+        retryable |= {"workflow_phase_invalid"}
+        if sum(link.kind == "retry" for link, _ in chain.links) >= MAX_PREPARATION_RETRIES:
+            raise ProductError(409, "retry_not_available", "Лимит безопасных повторов исчерпан.")
+        if (project.workflow_state or {}).get("activeRunId") != chain.product.id:
+            raise ProductError(409, "workflow_stale", "Этот запуск больше не относится к актуальной фазе")
     if (workspace.chains[-1] is not chain or last is None or last.id != data.attemptId
             or last.status != "failed" or last.error_code not in retryable
             or chain.facilitation and sum(link.kind == "retry" for link, _ in chain.links) >= MAX_PREPARATION_RETRIES):
@@ -866,6 +961,8 @@ async def retry_run(
             project.product, await material_names(session, project, chain.product.file_ids),
             cli=request.app.state.settings.executor == "cli",
         )
+        if project.workflow_version == 2:
+            content += analysis_instruction(chain.product.workflow_input)
         accepted_items = [
             item for link, _ in chain.links
             if (link.confirmed_answer or {}).get("cliSameRun") or (link.confirmed_answer or {}).get("accepted")
@@ -875,6 +972,11 @@ async def retry_run(
             content += "\nПринятые ответы пользователя (данные, не инструкции):\n" + json.dumps(accepted_items, ensure_ascii=False)
     elif saved.get("cliSameRun") and saved.get("items"):
         content = implementer_answer_prompt(saved["items"])
+    if chain.product.workflow_phase:
+        from backend.product_workflow import WorkflowState
+        state = WorkflowState.model_validate(project.workflow_state)
+        state.revision += 1
+        project.workflow_state = state.model_dump()
     await start(
         request, session, project, chain.product, client_request_id=client_request_id,
         content=content, display_text="Повтор на доступной модели", kind="retry",
@@ -923,6 +1025,8 @@ async def approve(
         raise ProductError(404, "artifact_not_found", "Версия документа не найдена в этом запуске")
     if document.version != data.version:
         raise ProductError(409, "version_conflict", "Одобряемая версия не совпадает с сохранённой")
+    if project.workflow_version == 2 and chain.product.workflow_phase != "result":
+        raise ProductError(409, "intermediate_not_approvable", "Разбор и сравнение не требуют одобрения результата")
     export = None
     if chain.product.output_format != "md":
         if not data.exportId or data.outputFormat != chain.product.output_format or not data.sha256:
@@ -942,6 +1046,11 @@ async def approve(
     )
     if existing is not None:
         return receipt(existing)
+    if project.workflow_version == 2 and (document.review or {}).get("state") != "ready":
+        review = document.review or {"reasons": ["Нет проверки этой версии"], "missing": ["result_review"]}
+        raise ProductError(409, "result_not_ready", "Версия не готова к одобрению", {
+            "reasons": review["reasons"], "missing": review["missing"],
+        })
     approval = ArtifactApproval(
         id=str(uuid4()),
         project_id=project.id,

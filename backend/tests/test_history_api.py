@@ -161,7 +161,7 @@ def make_app(
     )
 
 
-@pytest.mark.parametrize("preparation", [False, True])
+@pytest.mark.parametrize("preparation", [False, True, "analysis_only"])
 async def test_start_claude_allows_file_edits_without_unsafe_bypass(monkeypatch, preparation) -> None:
     captured: dict[str, object] = {}
     stdin = CapturingStdin()
@@ -189,7 +189,8 @@ async def test_start_claude_allows_file_edits_without_unsafe_bypass(monkeypatch,
     assert arguments[arguments.index("--permission-mode") + 1] == "acceptEdits"
     assert "--dangerously-skip-permissions" not in arguments
     if preparation:
-        assert arguments[arguments.index("--tools") + 1] == "Read,Glob,Grep,AskUserQuestion"
+        expected = "Read,Glob,Grep" if preparation == "analysis_only" else "Read,Glob,Grep,AskUserQuestion"
+        assert arguments[arguments.index("--tools") + 1] == expected
         assert "--strict-mcp-config" in arguments
         assert arguments[arguments.index("--mcp-config") + 1] == '{"mcpServers":{}}'
         assert "--disable-slash-commands" in arguments

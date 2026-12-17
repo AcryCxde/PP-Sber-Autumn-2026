@@ -54,6 +54,172 @@ def types(drafts: list[Draft]) -> list[str]:
     return [d.type.value for d in drafts]
 
 
+def test_trusted_inventory_dispatch_start_and_result_are_distinct_and_replay_stable() -> None:
+    from tests.test_team import reference  # noqa: PLC0415 — local fixture factory
+
+    agent = reference()
+    name = agent["runtimeName"]
+    journal_rows = [
+        row(1, "turn_started", {"prompt": "private", "trusted_agents": [agent]}),
+        row(
+            2,
+            "sdk",
+            {
+                "type": "system",
+                "subtype": "init",
+                "session_id": "runtime-1",
+                "agents": [name, "general-purpose"],
+            },
+        ),
+        assistant(
+            3,
+            [
+                {
+                    "type": "tool_use",
+                    "name": "Agent",
+                    "id": "call-1",
+                    "input": {"subagent_type": name, "prompt": "private"},
+                }
+            ],
+        ),
+        assistant(4, [{"type": "text", "text": "private result"}], parent="call-1"),
+        tool_result(5, "call-1"),
+    ]
+    events = [d for d in rows(*journal_rows) if d.type is EventType.TEAM_OBSERVED]
+    assert [d.payload["kind"] for d in events] == ["inventory", "sent", "started", "returned"]
+    assert events[1].payload["callId"] == "call-1"
+    assert all("private" not in json.dumps(d.payload) for d in events)
+    assert [d.event_id for d in rows(*journal_rows)] == [d.event_id for d in rows(*journal_rows)]
+    no_inventory = [journal_rows[0], *journal_rows[2:]]
+    assert not [d for d in rows(*no_inventory) if d.type is EventType.TEAM_OBSERVED]
+
+
+@pytest.mark.parametrize("as_blocks", [False, True])
+def test_trusted_contribution_comes_only_from_successful_matching_result(as_blocks: bool) -> None:
+    from tests.test_team import reference  # noqa: PLC0415 — local fixture factory
+
+    agent = reference()
+    name = agent["runtimeName"]
+    contribution = {"findings": ["Supported comparison"], "sourceIds": ["source-1"]}
+    frame = "CORETEAMS_CONTRIBUTION " + json.dumps(contribution)
+    content: JsonValue = [{"type": "text", "text": frame}] if as_blocks else frame
+    journal_rows = [
+        row(1, "turn_started", {"trusted_agents": [agent]}),
+        row(
+            2,
+            "sdk",
+            {"type": "system", "subtype": "init", "session_id": "runtime-1", "agents": [name]},
+        ),
+        assistant(3, [{"name": "Agent", "id": "call-1", "input": {"subagent_type": name}}]),
+        assistant(4, [{"text": "Private child output"}], parent="call-1"),
+        row(
+            5,
+            "sdk",
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {"tool_use_id": "call-1", "is_error": False, "content": content},
+                    ]
+                },
+            },
+        ),
+    ]
+    events = rows(*journal_rows)
+    contributions = [d for d in events if d.type.value == "team.contribution"]
+    assert len(contributions) == 1
+    assert contributions[0].payload == {
+        "runtimeId": "runtime-1",
+        "callId": "call-1",
+        "agentName": name,
+        "contribution": contribution,
+    }
+    assert "Private child output" not in json.dumps([d.payload for d in events])
+    assert frame not in json.dumps([d.payload for d in events])
+    assert [d.event_id for d in events] == [d.event_id for d in rows(*journal_rows)]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "error",
+        "unconfirmed",
+        "no_child",
+        "wrong_call",
+        "nested",
+        "prose",
+        "duplicate",
+        "extra",
+        "oversized",
+    ],
+)
+def test_unverified_or_malformed_contribution_is_not_published(invalid: str) -> None:
+    from tests.test_team import reference  # noqa: PLC0415 — local fixture factory
+
+    agent = reference()
+    name = agent["runtimeName"]
+    frame = 'CORETEAMS_CONTRIBUTION {"findings":["Supported"],"sourceIds":[]}'
+    if invalid == "prose":
+        frame = "Private prose " + frame
+    elif invalid == "duplicate":
+        frame = 'CORETEAMS_CONTRIBUTION {"findings":["a"],"findings":["b"],"sourceIds":[]}'
+    elif invalid == "extra":
+        frame = 'CORETEAMS_CONTRIBUTION {"findings":["a"],"sourceIds":[],"raw":"private"}'
+    elif invalid == "oversized":
+        frame = "CORETEAMS_CONTRIBUTION " + json.dumps({"findings": ["x" * 2001], "sourceIds": []})
+    block: dict[str, JsonValue] = {"tool_use_id": "call-1", "is_error": False, "content": frame}
+    if invalid == "error":
+        block["is_error"] = True
+    elif invalid == "unconfirmed":
+        block.pop("is_error")
+    elif invalid == "wrong_call":
+        block["tool_use_id"] = "other"
+    journal_rows = [
+        row(1, "turn_started", {"trusted_agents": [agent]}),
+        row(
+            2,
+            "sdk",
+            {"type": "system", "subtype": "init", "session_id": "runtime-1", "agents": [name]},
+        ),
+        assistant(3, [{"name": "Agent", "id": "call-1", "input": {"subagent_type": name}}]),
+    ]
+    if invalid != "no_child":
+        journal_rows.append(assistant(4, [{"text": "private"}], parent="call-1"))
+    journal_rows.append(
+        row(
+            5,
+            "sdk",
+            {
+                "type": "user",
+                "parent_tool_use_id": "call-1" if invalid == "nested" else None,
+                "message": {"content": [block]},
+            },
+        )
+    )
+    assert not [d for d in rows(*journal_rows) if d.type.value == "team.contribution"]
+
+
+def test_observed_inventory_before_turn_is_reused_only_until_sdk_client_boundary() -> None:
+    from tests.test_team import reference  # noqa: PLC0415 — local fixture factory
+
+    agent = reference()
+    name = agent["runtimeName"]
+    init = row(
+        1,
+        "sdk",
+        {"type": "system", "subtype": "init", "session_id": "same-session", "agents": [name]},
+        turn=None,
+    )
+    begin = row(2, "turn_started", {"prompt": "private", "trusted_agents": [agent]})
+    events = [d for d in rows(init, begin) if d.type is EventType.TEAM_OBSERVED]
+    assert [d.payload["kind"] for d in events] == ["inventory"]
+    boundary = row(2, "session_started", {}, turn=None)
+    begin_after_boundary = row(3, "turn_started", {"prompt": "private", "trusted_agents": [agent]})
+    assert not [
+        d for d in rows(init, boundary, begin_after_boundary) if d.type is EventType.TEAM_OBSERVED
+    ]
+
+
 def test_happy_journal_maps_to_public_lifecycle() -> None:
     assert types(journal("happy")) == [
         "run.started",

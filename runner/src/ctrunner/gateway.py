@@ -91,7 +91,13 @@ def hello_message(
     return {
         "v": WIRE_VERSION, "type": "hello", "project_id": project_id,
         "runner_version": runner_version, "session_id": session_id, "last_seq": last_seq,
-        "capabilities": {"docx_export_v1": True, "read_only_preparation_v1": True},
+        # Ordered assistant text is journaled before native forks/results. This
+        # capability promises frame delivery, not validation or a runtime phase hook.
+        "capabilities": {"docx_export_v1": True, "read_only_preparation_v1": True,
+                         "preliminary_analysis_frames_v1": True,
+                         "separated_preparation_v1": True,
+                         "read_only_business_v1": True, "write_business_v1": True,
+                         "trusted_team_v1": True},
     }  # fmt: skip
 
 
@@ -188,6 +194,10 @@ def command_to_raw(cmd: Command) -> dict[str, JsonValue]:
                 raw["input_files"] = list(cmd.input_files)
             if cmd.tool_policy is not None:
                 raw["tool_policy"] = cmd.tool_policy
+            if cmd.business_output_path is not None:
+                raw["business_output_path"] = cmd.business_output_path
+            if cmd.trusted_agents:
+                raw["trusted_agents"] = [agent.to_json() for agent in cmd.trusted_agents]
             if cmd.output is not None:
                 raw["output"] = {
                     "format": cmd.output.format,

@@ -275,11 +275,127 @@ async def test_fork_waits_for_answer_from_inbox(env: Env) -> None:
     assert "fork_answered" in env.kinds()
 
 
+async def test_roster_change_is_durable_idle_boundary_before_any_query(env: Env) -> None:
+    from tests.test_team import reference  # noqa: PLC0415 — local fixture factory
+
+    client = FakeClient([])
+    put(
+        env.inbox_dir,
+        {
+            "id": "roster",
+            "kind": "message",
+            "text": "business",
+            "tool_policy": "read_only_business",
+            "trusted_agents": [reference()],
+        },
+    )
+    assert await env.session.run(client) is Exit.RECONFIGURE
+    assert client.prompts == []
+    assert env.events_of("turn_started") == []
+    state = load_state(env.state_file)
+    assert state.open_turn is None
+    assert len(state.queue) == 1
+    assert state.queue[0].trusted_agents[0].runtimeName == reference()["runtimeName"]
+    assert env.session.reconfiguration_state() == state
+
+
 @pytest.mark.parametrize("recovery", [False, True])
-async def test_preparation_blocks_all_mutating_and_custom_tools_before_execution(
-    env: Env, recovery: bool
+@pytest.mark.parametrize("policy", ["read_only_business", "write_business"])
+async def test_business_tools_are_closed_and_write_only_canonical_path(
+    env: Env, recovery: bool, policy: str
 ) -> None:
-    cmd = MessageCmd("prepare", "read materials", tool_policy="read_only_preparation")
+    canonical = "coreteams/result.md" if policy == "write_business" else None
+    cmd = MessageCmd(
+        "business", "business data", tool_policy=policy, business_output_path=canonical
+    )
+    client = FakeClient([])
+    if recovery:
+        run = asyncio.create_task(
+            env.session.run(client, Continue("business", cmd, 1, ResumeMode.RESUME))
+        )
+        await env.wait_kind(EventKind.TURN_RESUMED)
+    else:
+        raw = {"id": "business", "kind": "message", "text": cmd.text, "tool_policy": policy}
+        if canonical is not None:
+            raw["business_output_path"] = canonical
+        put(env.inbox_dir, raw)
+        run = asyncio.create_task(env.session.run(client))
+        await env.wait_kind(EventKind.TURN_STARTED)
+    try:
+        restored = load_state(env.state_file).open_turn.cmd
+        assert restored == cmd
+        for tool in (
+            "Bash",
+            "Edit",
+            "AskUserQuestion",
+            "WebFetch",
+            "WebSearch",
+            "mcp__custom__read",
+            "FutureTool",
+        ):
+            out = await env.session.pre_tool_use(
+                hook_input(tool, {}, env.project), "blocked", {"signal": None}
+            )
+            assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+            assert isinstance(
+                await env.session.can_use_tool(tool, {}, ToolPermissionContext()),
+                PermissionResultDeny,
+            )
+        for tool in ("Read", "Glob", "Grep", "Agent", "Task"):
+            assert (
+                await env.session.pre_tool_use(
+                    hook_input(tool, {}, env.project), "allowed", {"signal": None}
+                )
+                == {}
+            )
+        for path in ("private.md", "coreteams/other.md", "../result.md"):
+            out = await env.session.pre_tool_use(
+                hook_input("Write", {"file_path": path}, env.project), "write", {"signal": None}
+            )
+            assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+            assert isinstance(
+                await env.session.can_use_tool(
+                    "Write", {"file_path": path}, ToolPermissionContext()
+                ),
+                PermissionResultDeny,
+            )
+        if canonical:
+            assert (
+                await env.session.pre_tool_use(
+                    hook_input("Write", {"file_path": canonical}, env.project),
+                    "write",
+                    {"signal": None},
+                )
+                == {}
+            )
+            assert isinstance(
+                await env.session.can_use_tool(
+                    "Write", {"file_path": canonical}, ToolPermissionContext()
+                ),
+                PermissionResultAllow,
+            )
+            (env.project / "coreteams").mkdir(exist_ok=True)
+            (env.project / canonical).symlink_to(env.inbox_dir / "private.md")
+            denied = await env.session.pre_tool_use(
+                hook_input("Write", {"file_path": canonical}, env.project),
+                "write",
+                {"signal": None},
+            )
+            assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert env.events_of("fork_question") == []
+        client.queue.put_nowait(result())
+        await env.wait_kind(EventKind.TURN_COMPLETED)
+    finally:
+        put(env.inbox_dir, {"id": "stop", "kind": "stop"})
+        await run
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("policy", ["read_only_preparation", "analysis_only"])
+async def test_preparation_blocks_all_mutating_and_custom_tools_before_execution(
+    env: Env, recovery: bool, policy: str
+) -> None:
+    cmd = MessageCmd("prepare", "read materials", tool_policy=policy)
     client = FakeClient([])
     if recovery:
         run = asyncio.create_task(
@@ -294,7 +410,7 @@ async def test_preparation_blocks_all_mutating_and_custom_tools_before_execution
         run = asyncio.create_task(env.session.run(client))
         await env.wait_kind(EventKind.TURN_STARTED)
     try:
-        assert load_state(env.state_file).open_turn.cmd.tool_policy == "read_only_preparation"
+        assert load_state(env.state_file).open_turn.cmd.tool_policy == policy
         for tool in (
             "Write",
             "Edit",
@@ -312,13 +428,26 @@ async def test_preparation_blocks_all_mutating_and_custom_tools_before_execution
             assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
             verdict = await env.session.can_use_tool(tool, {}, ToolPermissionContext())
             assert isinstance(verdict, PermissionResultDeny)
-        for tool in ("Read", "Glob", "Grep", "AskUserQuestion"):
+        readable = ("Read", "Glob", "Grep")
+        allowed = readable if policy == "analysis_only" else (*readable, "AskUserQuestion")
+        for tool in allowed:
             out = await env.session.pre_tool_use(
                 hook_input(tool, {"file_path": "materials/a.md"}, env.project),
                 "read",
                 {"signal": None},
             )
             assert out == {}
+        if policy == "analysis_only":
+            out = await env.session.pre_tool_use(
+                hook_input("AskUserQuestion", {}, env.project), "ask-denied", {"signal": None}
+            )
+            assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+            verdict = await env.session.can_use_tool("AskUserQuestion", {}, ToolPermissionContext())
+            assert isinstance(verdict, PermissionResultDeny)
+            assert env.events_of("fork_question") == []
+            client.queue.put_nowait(result())
+            await env.wait_kind(EventKind.TURN_COMPLETED)
+            return
         ask = asyncio.create_task(
             env.session.can_use_tool(
                 "AskUserQuestion", {"questions": [{"question": "Q?"}]}, ToolPermissionContext()
@@ -528,7 +657,8 @@ async def test_command_during_commit_is_queued_and_turn_waits(tmp_path: Path) ->
 
 
 async def test_docx_output_is_resolved_from_project_root_not_process_cwd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     env = Env(tmp_path)
     coreteams = env.project / "coreteams"
@@ -547,24 +677,38 @@ async def test_docx_output_is_resolved_from_project_root_not_process_cwd(
         output = OutputSpec(
             "docx", "coreteams/result.md", "coreteams/result.docx", "coreteams-docx-node-v1"
         )
-        put(env.inbox_dir, {
-            "id": "c1", "kind": "message", "text": "go",
-            "output": {
-                "format": output.format,
-                "canonical_path": output.canonical_path,
-                "export_path": output.export_path,
-                "generator": output.generator,
+        put(
+            env.inbox_dir,
+            {
+                "id": "c1",
+                "kind": "message",
+                "text": "go",
+                "output": {
+                    "format": output.format,
+                    "canonical_path": output.canonical_path,
+                    "export_path": output.export_path,
+                    "generator": output.generator,
+                },
             },
-        })
+        )
         run = asyncio.create_task(env.session.run(FakeClient([result()])))
         await env.wait_kind(EventKind.TURN_COMPLETED)
         put(env.inbox_dir, {"id": "c2", "kind": "stop"})
         assert await run is Exit.STOPPED
         assert env.commit.turns == ["c1"]
-        assert validated == [([
-            "/usr/local/bin/ctrunner-docx", "validate", "--input", "coreteams/result.md",
-            "--output", "coreteams/result.docx",
-        ], env.project.resolve())]
+        assert validated == [
+            (
+                [
+                    "/usr/local/bin/ctrunner-docx",
+                    "validate",
+                    "--input",
+                    "coreteams/result.md",
+                    "--output",
+                    "coreteams/result.docx",
+                ],
+                env.project.resolve(),
+            )
+        ]
     finally:
         env.log.close()
 

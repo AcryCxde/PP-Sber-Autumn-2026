@@ -51,9 +51,28 @@ def test_capabilities_are_recorded_without_dropping_docx(tmp_path):
             assert app.state.runner_bridge.connected_capability("docx_export_v1")
 
 
-def test_queued_preparation_is_not_delivered_to_reconnected_legacy_runner(tmp_path):
+def test_trusted_roster_not_replayed_to_business_capable_runner_without_registry_capability(tmp_path):
+    from backend.product_team import TeamState, request_agent
+
+    agent = request_agent(TeamState(projectId="p1"), competence="analyst", request_id="request", source="brief").agents[0]
+    ref = {key: getattr(agent, key) for key in ("id", "version", "template", "runtimeName", "definitionSha256")}
     transport = RunnerTransport(tmp_path / "transport.db")
-    transport.message("p1", "prepare-1", "prepare-1", "prepare", tool_policy="read_only_preparation")
+    transport.message("p1", "trusted", "trusted", "private", tool_policy="read_only_business", trusted_agents=[ref])
+    app = create_runner_app(transport, {"p1": "test-token-p1"})
+    with TestClient(app) as client:
+        with client.websocket_connect("/v1/runner", headers={"Authorization": "Bearer test-token-p1"}) as ws:
+            ws.send_json({"v": 1, "type": "hello", "project_id": "p1", "runner_version": "old",
+                "last_seq": 0, "session_id": None, "capabilities": {"read_only_business_v1": True}})
+            assert ws.receive_json()["type"] == "welcome"
+            with pytest.raises(WebSocketDisconnect):
+                ws.receive_json()
+
+
+@pytest.mark.parametrize("policy", ["read_only_preparation", "analysis_only", "read_only_business", "write_business"])
+def test_queued_preparation_is_not_delivered_to_reconnected_legacy_runner(tmp_path, policy):
+    transport = RunnerTransport(tmp_path / "transport.db")
+    transport.message("p1", "prepare-1", "prepare-1", "prepare", tool_policy=policy,
+                      **({"business_output_path": "coreteams/result.md"} if policy == "write_business" else {}))
     app = create_runner_app(transport, {"p1": "test-token-p1"})
     with TestClient(app) as client:
         with client.websocket_connect("/v1/runner", headers={"Authorization": "Bearer test-token-p1"}) as ws:

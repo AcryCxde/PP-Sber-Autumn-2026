@@ -20,6 +20,7 @@ class NormalizedEvent(TypedDict, total=False):
     plugins: list[Any]
     name: str | None
     tool_id: str | None
+    parent_tool_use_id: str
     input: Any
     status: str
     result_type: str | None
@@ -160,6 +161,10 @@ def parse_event(raw: str) -> list[NormalizedEvent]:
                     )
                 )
 
+        parent = event.get("parent_tool_use_id")
+        if isinstance(parent, str) and parent:
+            for normalized in events:
+                normalized["parent_tool_use_id"] = parent
         return events
 
     if event_type == "user":
@@ -248,6 +253,10 @@ def parse_event(raw: str) -> list[NormalizedEvent]:
                 result["result_type"] = tool_result.get("type")
             events.append(result)
 
+        parent = event.get("parent_tool_use_id")
+        if isinstance(parent, str) and parent:
+            for normalized in events:
+                normalized["parent_tool_use_id"] = parent
         return events
 
     if event_type == "result":

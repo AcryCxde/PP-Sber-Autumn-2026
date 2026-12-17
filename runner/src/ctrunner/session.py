@@ -61,6 +61,7 @@ from ctrunner.recovery import (
 from ctrunner.redact import Redactor
 from ctrunner.sdkevents import normalize, session_id_of, to_json
 from ctrunner.state import OpenTurn, PersistedState, is_session_id
+from ctrunner.team import TrustedAgent
 from ctrunner.turn import (
     Commit,
     Committing,
@@ -95,6 +96,11 @@ class SdkClient(Protocol):
 class Exit(IntEnum):
     STOPPED = 0
     CRASHED = 1  # Docker перезапустит контейнер
+    RECONFIGURE = 2  # clean idle boundary; no query has been sent for queued command
+
+
+class ReconfigureClient(Exception):
+    """The next command needs a new initialized SDK client, not hot reload."""
 
 
 def _realpath(path: Path) -> Path:
@@ -165,12 +171,38 @@ class Session:
         self._stop = asyncio.Event()
         self._fatal: BaseException | None = None
         self._fatal_set = asyncio.Event()
+        self._client_agents = self.initial_agents()
+
+    def initial_agents(self) -> tuple[TrustedAgent, ...]:
+        """Roster for the first pending command, fixed until an explicit idle boundary."""
+        command = (
+            self._saved.open_turn.cmd
+            if self._saved.open_turn
+            else next(iter(self._saved.queue), None)
+        )
+        return () if command is None else command.trusted_agents
+
+    def reconfiguration_state(self) -> PersistedState:
+        return self._snapshot()
+
+    def _ensure_client_roster(self) -> None:
+        if (
+            isinstance(self._state, Working)
+            and self._state.cmd.trusted_agents != self._client_agents
+        ):
+            # This command has not emitted TURN_STARTED or queried the SDK yet.
+            self._state = Idle((self._state.cmd, *self._state.queue))
+            self._save()
+            raise ReconfigureClient()
 
     # --- жизненный цикл -------------------------------------------------------------------
 
     async def run(self, client: SdkClient, recovery: Recovery = CLEAN) -> Exit:
         await self._ack_redelivered()
-        await self._recover(client, recovery)
+        try:
+            await self._recover(client, recovery)
+        except ReconfigureClient:
+            return Exit.RECONFIGURE
         tasks = [
             asyncio.create_task(self._read(client)),
             asyncio.create_task(self._commands(client)),
@@ -188,6 +220,8 @@ class Session:
             await asyncio.gather(*tasks, return_exceptions=True)
         errors = [e for t in done if (e := t.exception()) is not None]
         if errors:
+            if all(isinstance(error, ReconfigureClient) for error in errors):
+                return Exit.RECONFIGURE
             return self.crash(errors[0])
         if any(t.result() is Exit.CRASHED for t in done):
             return self.crash(None)
@@ -325,6 +359,7 @@ class Session:
         for effect in effects:
             match effect:
                 case SendPrompt(turn_id=turn_id, text=text):
+                    self._ensure_client_roster()
                     self._touch()
                     self._save()  # открытый ход durable до query
                     self._log.append(EventKind.TURN_STARTED, turn_id, self._started(text))
@@ -346,7 +381,10 @@ class Session:
         # `SendPrompt` рождается вместе с `Working`: команда хода уже в состоянии.
         if not isinstance(self._state, Working):
             raise RuntimeError(f"expected Working, got {type(self._state).__name__}")
-        return turn_started_payload(prompt, self._state.cmd)
+        payload = turn_started_payload(prompt, self._state.cmd)
+        if self._state.cmd.trusted_agents:
+            payload["trusted_agents"] = [a.to_json() for a in self._state.cmd.trusted_agents]
+        return payload
 
     async def _start_queued(self, client: SdkClient) -> None:
         if isinstance(self._state, Idle):
@@ -493,16 +531,36 @@ class Session:
         # The command is durable before query, including fork answers and recovery.
         # A closed allowlist also rejects MCP, custom tools and delegated execution.
         state = self._state
-        return (
-            isinstance(state, Working | Committing)
-            and state.cmd.tool_policy == "read_only_preparation"
-            and tool not in {"Read", "Glob", "Grep", "AskUserQuestion"}
-        )
+        if not isinstance(state, Working | Committing):
+            return False
+        allowed = {
+            "analysis_only": {"Read", "Glob", "Grep"},
+            "read_only_preparation": {"Read", "Glob", "Grep", "AskUserQuestion"},
+            "read_only_business": {"Read", "Glob", "Grep", "Agent", "Task"},
+            "write_business": {"Read", "Glob", "Grep", "Agent", "Task", "Write"},
+        }.get(state.cmd.tool_policy or "")
+        return allowed is not None and tool not in allowed
 
     def _verdict(self, tool: str, tool_input: dict[str, Any], cwd: str) -> Verdict:
         if self._preparation_denied(tool):
-            return Deny("?", "подготовка допускает только чтение материалов и вопрос пользователю")
+            return Deny("?", "инструмент запрещён политикой текущей фазы подготовки")
         try:
+            state = self._state
+            if (
+                isinstance(state, Working | Committing)
+                and state.cmd.tool_policy == "write_business"
+                and tool == "Write"
+            ):
+                raw = tool_input.get("file_path")
+                if not isinstance(raw, str) or state.cmd.business_output_path is None:
+                    return Deny("?", "не указан путь результата")
+                target = self._resolve(Path(cwd) / raw)
+                lexical = self._resolve(self._project_dir) / state.cmd.business_output_path
+                canonical = self._resolve(lexical)
+                # Even an in-project symlink must not redirect a canonical write
+                # onto another private file. The result path itself is pinned.
+                if target != canonical or canonical != lexical:
+                    return Deny("?", "запись разрешена только в файл результата")
             return check(tool, tool_input, Path(cwd), self._policy, self._resolve)
         except Exception as error:  # сбой сторожа не должен пропускать вызов
             return Deny("?", f"сторож не смог проверить вызов: {type(error).__name__}")
@@ -513,8 +571,17 @@ class Session:
         self._touch()
         if self._preparation_denied(tool_name):
             return PermissionResultDeny(
-                message="подготовка допускает только чтение и вопрос пользователю"
+                message="инструмент запрещён политикой текущей фазы подготовки"
             )
+        state = self._state
+        if (
+            isinstance(state, Working | Committing)
+            and state.cmd.tool_policy == "write_business"
+            and tool_name == "Write"
+        ):
+            verdict = self._verdict(tool_name, tool_input, str(self._project_dir))
+            if isinstance(verdict, Deny):
+                return PermissionResultDeny(message=verdict.reason)
         if tool_name != "AskUserQuestion":
             return PermissionResultAllow()
         fork_id = _new_id()

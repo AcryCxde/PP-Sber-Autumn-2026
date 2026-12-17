@@ -34,7 +34,7 @@ from ctrunner.probe import ProbeResult, probe
 from ctrunner.protocol import EventKind
 from ctrunner.recovery import CLEAN, Recovery, plan
 from ctrunner.redact import Redactor
-from ctrunner.session import EventSink, SdkClient, Session
+from ctrunner.session import EventSink, Exit, SdkClient, Session
 from ctrunner.state import PersistedState, StateCorrupt, load_state, save_state
 
 EX_CONFIG: Final = 78  # sysexits: ошибка конфигурации, рестарт не поможет
@@ -167,6 +167,7 @@ async def run_with_resume[S: Launchable](  # noqa: PLR0913 — зависимо�
     вторая неудача — обычный crash.
     """
     resume = resumable
+    reconfigured = False
     while True:
         session_state = replace(state, session_id=resume)
         recovery = plan(session_state, head, resumable=resume is not None)
@@ -176,9 +177,23 @@ async def run_with_resume[S: Launchable](  # noqa: PLR0913 — зависимо�
         try:
             async with open_client(session, resume) as client:
                 connected = True
-                return await session.run(client, recovery)
+                outcome = await session.run(client, recovery)
+            if outcome == Exit.RECONFIGURE and isinstance(session, Session):
+                state = session.reconfiguration_state()
+                if state.open_turn is not None:
+                    return session.crash(RuntimeError("unsafe roster boundary"))
+                resume = state.session_id
+                reconfigured = True
+                continue
+            return outcome
         except ProcessError as error:
-            if connected or resume is None:
+            pending = state.open_turn.cmd if state.open_turn else next(iter(state.queue), None)
+            if (
+                connected
+                or resume is None
+                or reconfigured
+                or (pending is not None and pending.trusted_agents)
+            ):
                 return session.crash(error)
             diag("resume_failed", session_id=resume, detail=redact(str(error)))
             resume = None
@@ -270,6 +285,15 @@ async def run(cfg: RunnerConfig) -> int:
             return session
 
         def open_client(session: Session, resume: str | None) -> ClaudeSDKClient:
+            # A new client must prove its own inventory, never reuse the old process's.
+            log.append(
+                EventKind.SESSION_STARTED,
+                None,
+                {
+                    "project_id": cfg.project_id,
+                    "runner_version": __version__,
+                },
+            )
             options = ClaudeAgentOptions(
                 cwd=cfg.project_dir,
                 setting_sources=["project"],
@@ -279,6 +303,10 @@ async def run(cfg: RunnerConfig) -> int:
                 can_use_tool=session.can_use_tool,
                 stderr=session.sdk_stderr,
                 resume=resume,
+                agents={
+                    agent.runtimeName: agent.sdk_definition() for agent in session.initial_agents()
+                }
+                or None,
             )
             return ClaudeSDKClient(options=options)
 

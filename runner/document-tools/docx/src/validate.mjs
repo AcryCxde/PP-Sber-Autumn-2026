@@ -30,14 +30,25 @@ function entries(buffer) {
   return values;
 }
 
+function visibleText(xml) {
+  return [...xml.matchAll(/<w:t(?:\s[^>]*)?>(.*?)<\/w:t>/gs)].map(match =>
+    match[1].replace(/&#x([0-9a-f]+);|&#(\d+);|&(amp|lt|gt|quot|apos);/gi, (_, hex, decimal, named) => {
+      if (hex || decimal) return String.fromCodePoint(Number.parseInt(hex || decimal, hex ? 16 : 10));
+      return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[named];
+    })).join('');
+}
+
 export function validateDocx(data, { requiredHeadings = [], sourceSha256 = '' } = {}) {
   if (!Buffer.isBuffer(data) || data.length < 4 || data.readUInt32LE(0) !== 0x04034b50) throw new Error('not_docx');
   const found = entries(data);
   for (const name of REQUIRED) if (!found.has(name)) throw new Error('missing_docx_member');
   const xml = found.get('word/document.xml').toString('utf8');
-  const visible = [...xml.matchAll(/<w:t(?:\s[^>]*)?>(.*?)<\/w:t>/g)].map(match => match[1]).join(' ');
+  const visible = [...xml.matchAll(/<w:t(?:\s[^>]*)?>(.*?)<\/w:t>/gs)].map(match => match[1]).join(' ');
   if (!visible.trim()) throw new Error('empty_docx');
-  for (const heading of requiredHeadings) if (!visible.includes(heading)) throw new Error('missing_required_heading');
+  const headings = [...xml.matchAll(/<w:p(?:\s[^>]*)?>.*?<\/w:p>/gs)]
+    .filter(match => /<w:pStyle\s+w:val="Heading[1-6]"\s*\/>/.test(match[0]))
+    .map(match => visibleText(match[0]));
+  for (const heading of requiredHeadings) if (!headings.includes(heading)) throw new Error('missing_required_heading');
   if (sourceSha256 && !found.get('docProps/core.xml').toString('utf8').includes(`source-sha256=${sourceSha256}`)) throw new Error('source_digest_mismatch');
   return { sizeBytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), visibleChars: visible.length };
 }

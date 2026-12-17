@@ -6,6 +6,8 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { inflateRawSync } from 'node:zlib';
+import { parseMarkdown } from '../src/markdown.mjs';
 import { renderDocx } from '../src/render.mjs';
 import { validateDocx } from '../src/validate.mjs';
 
@@ -22,6 +24,61 @@ const markdown = `# Итог
 |---|---|
 | Формат | DOCX |
 `;
+
+function zipMember(buffer, name) {
+  let offset = 0;
+  while (buffer.readUInt32LE(offset) === 0x04034b50) {
+    const size = buffer.readUInt32LE(offset + 18);
+    const nameLength = buffer.readUInt16LE(offset + 26);
+    const start = offset + 30 + nameLength + buffer.readUInt16LE(offset + 28);
+    if (buffer.subarray(offset + 30, offset + 30 + nameLength).toString() === name) {
+      const data = buffer.subarray(start, start + size);
+      return (buffer.readUInt16LE(offset + 8) === 8 ? inflateRawSync(data) : data).toString();
+    }
+    offset = start + size;
+  }
+  throw new Error(`Missing member ${name}`);
+}
+
+test('parses header tables, escaped pipes and all heading levels without losing cells', () => {
+  const blocks = parseMarkdown('###### Детали\n\nПоле | Значение\n--- | ---\nЦена | 12 345 ₽\nУсловие | Договор \\| приложение\nКоротко\n\n| A | B |\n| --- | --- |\n| 1 | 2 | 3 |');
+  assert.equal(blocks[0].level, 6);
+  assert.equal(blocks[1].kind, 'table');
+  assert.deepEqual(blocks[1].rows, [['Поле', 'Значение'], ['Цена', '12 345 ₽'], ['Условие', 'Договор | приложение']]);
+  assert.equal(blocks[2].content[0].text, 'Коротко');
+  assert.deepEqual(blocks[3].rows[1], ['1', '2', '3']);
+});
+
+test('Word structure uses repeating table header, real line breaks and visible safe links', async () => {
+  const long = 'ДлинноеЗначение'.repeat(30);
+  const source = '# Итог\n\n## Цена\n- 12 345 ₽\n\n1. Проверить\n\n| Поле | Значение |\n| --- | --- |\n| Договор \\| приложение | **12 345 ₽** |\n| URL | [Банк](https://example.org/report?x=1&y=2) |\n| Код | ' + long + ' |\n\n[Банк](https://example.org/report?x=1&y=2)\n\n[Плохо](javascript:alert(1))\n\n![Картинка](https://example.org/img)\n\n```\nстрока 1\nстрока 2\n```';
+  const data = await renderDocx(source);
+  const xml = zipMember(data, 'word/document.xml');
+  assert.match(xml, /<w:pStyle w:val="Heading1"/);
+  assert.match(xml, /<w:pStyle w:val="Heading2"/);
+  assert.match(xml, /<w:numPr>/);
+  assert.match(xml, /<w:tblHeader/);
+  assert.match(xml, /<w:tblLayout w:type="fixed"/);
+  assert.match(xml, /<w:br\s*\/>/);
+  assert.match(xml, /<w:hyperlink /);
+  assert.match(xml, /https:\/\/example.org\/report\?x=1&amp;y=2/);
+  assert.match(xml, /Договор \| приложение/);
+  assert.match(xml, /12 345 ₽/);
+  assert(xml.includes(long));
+  assert(!xml.includes('<w:drawing'));
+  const rels = zipMember(data, 'word/_rels/document.xml.rels');
+  assert(rels.includes('https://example.org/report?x=1&amp;y=2'));
+  assert(!rels.includes('javascript:') && !rels.includes('example.org/img'));
+  assert.match(zipMember(data, 'word/styles.xml'), /w:styleId="Heading1"/);
+  validateDocx(data, { requiredHeadings: ['Цена'] });
+});
+
+test('required headings must be real headings, with XML entities decoded', async () => {
+  const bodyOnly = await renderDocx('Цена\n\nТекст');
+  assert.throws(() => validateDocx(bodyOnly, { requiredHeadings: ['Цена'] }), /missing_required_heading/);
+  const heading = await renderDocx('# Цена & условия');
+  assert.doesNotThrow(() => validateDocx(heading, { requiredHeadings: ['Цена & условия'] }));
+});
 
 test('renders and validates a Russian DOCX with required blocks', async () => {
   const data = await renderDocx(markdown, { title: 'Итог' });

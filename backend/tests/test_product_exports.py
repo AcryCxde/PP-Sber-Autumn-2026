@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from html.parser import HTMLParser
+from xml.etree import ElementTree
 from unittest.mock import AsyncMock
 import io
 import os
@@ -49,6 +51,125 @@ def change_artifact(client, app, artifact_id, **values):
                 setattr(item, key, value)
             await session.commit()
     client.portal.call(change)
+
+
+class ExportHTML(HTMLParser):
+    def __init__(self, value):
+        super().__init__()
+        self.elements = []
+        self.feed(value)
+
+    def handle_starttag(self, tag, attrs):
+        self.elements.append((tag, dict(attrs)))
+
+
+FORMATTED_SOURCE = (
+    '# Решение для Иванова\r\n\r\n'
+    '## Стоимость\n- **Сумма**: 12 345 ₽\n- `Единица`: месяц\n\n'
+    '1. Проверить\n2. Согласовать\n\n'
+    '| Поле | Значение |\n| :--- | ---: |\n'
+    '| Цена | 12 345 ₽ |\n| Условие | Договор \\| приложение |\n'
+    '| Источник | [Банк](https://example.org/report?x=1&y=2) |\n'
+    '| Идентификатор | ' + 'ДлинноеЗначение' * 25 + ' |\n\n'
+    '### Источники\n[Банк](https://example.org/report?x=1&y=2)\n\n'
+    '```text\nпервая строка\nвторая строка\n```\n'
+)
+
+
+def test_formatted_html_and_md_through_download_route(tmp_path, claude):
+    app = make_app(tmp_path)
+    with TestClient(app) as client:
+        sign_in(client)
+        project, _, run = started_project(client, claude)
+        document = run["artifacts"][-1]
+        data = FORMATTED_SOURCE.encode()
+        digest = hashlib.sha256(data).hexdigest()
+        change_artifact(client, app, document["id"], content=FORMATTED_SOURCE,
+                        size_bytes=len(data), sha256=digest)
+        response = client.get(route(project, run["id"], document["id"]))
+        assert response.status_code == 200, response.text
+        elements = ExportHTML(response.text).elements
+        tags = [tag for tag, _ in elements]
+        for tag in ["h1", "h2", "h3", "ul", "ol", "li", "table", "thead", "tbody", "th", "td", "strong", "code"]:
+            assert tag in tags
+        assert tags.count("table") == 1 and tags.count("th") == 2
+        assert "Договор | приложение" in response.text
+        assert "12 345 ₽" in response.text and "ДлинноеЗначение" * 25 in response.text
+        links = [attrs for tag, attrs in elements if tag == "a"]
+        assert links and all(item["href"] == "https://example.org/report?x=1&y=2" for item in links)
+        assert all("noreferrer" in item["rel"] for item in links)
+        assert '@media print' in response.text and 'overflow-wrap:anywhere' in response.text
+        assert response.headers["x-source-sha256"] == digest
+        assert response.headers["x-content-sha256"] == hashlib.sha256(response.content).hexdigest()
+        assert "sandbox" in response.headers["content-security-policy"]
+        md = client.get(route(project, run["id"], document["id"], "md"))
+        assert md.content == data and md.headers["x-source-sha256"] == digest
+
+
+@pytest.mark.parametrize("markup", [
+    '<script>alert(1)</script><iframe src="https://example.org"></iframe>',
+    '<img src="https://example.org/a" onerror="alert(1)">',
+    '![Картинка](https://example.org/a)',
+    '[Опасно](javascript:alert(1))', '[Опасно](data:text/html;base64,abc)',
+    '[Опасно](file:///etc/passwd)', '[Опасно](//example.org/a)',
+    '[Опасно](java\tscript:alert)', '[Опасно](https://user:pass@example.org)',
+])
+def test_html_does_not_activate_untrusted_markup_or_resources(markup):
+    from backend.product_exports import html_document
+
+    result = html_document(markup.encode(), '<unsafe title>').decode()
+    elements = ExportHTML(result).elements
+    assert not {tag for tag, _ in elements} & {"script", "iframe", "img", "object", "embed", "link"}
+    assert not [attrs for tag, attrs in elements if tag == "a"]
+    assert '&lt;unsafe title&gt;' in result
+    assert 'Content-Security-Policy' in result and 'default-src' in result
+
+
+def test_html_subset_handles_optional_pipe_tables_fences_and_unbounded_list_markers():
+    from backend.product_exports import html_document
+
+    source = ('###### Детали\n\nПоле | Значение\n--- | ---\nЦена | 12 345 ₽\n'
+              'Коротко\n\n~~~text\n# Только код\n<script>\n~~~\n\n'
+              + '1' * 5000 + '. Сохранить текст\n')
+    result = html_document(source.encode(), "Итог").decode()
+    tags = [tag for tag, _ in ExportHTML(result).elements]
+    assert 'h6' in tags and 'table' in tags and tags.count('th') == 2
+    assert '<p>Коротко</p>' in result
+    assert '# Только код\n&lt;script&gt;' in result
+    assert '1' * 5000 + '. Сохранить текст' in result
+    assert 'ol' not in tags and 'script' not in tags
+
+
+def test_formatted_docx_preserves_structure_and_visible_sources(tmp_path, claude):
+    app = make_app(tmp_path)
+    with TestClient(app) as client:
+        sign_in(client)
+        configure_docx(app)
+        project, _, run = started_project(client, claude)
+        document = run["artifacts"][-1]
+        data = FORMATTED_SOURCE.encode()
+        digest = hashlib.sha256(data).hexdigest()
+        change_artifact(client, app, document["id"], content=FORMATTED_SOURCE,
+                        size_bytes=len(data), sha256=digest)
+        response = client.get(route(project, run["id"], document["id"], "docx"))
+        assert response.status_code == 200, response.text
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            xml = ElementTree.fromstring(archive.read("word/document.xml"))
+            ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+            assert xml.find(".//w:tbl", ns) is not None
+            assert xml.find(".//w:tblHeader", ns) is not None
+            assert xml.find(".//w:numPr", ns) is not None
+            assert xml.find(".//w:br", ns) is not None
+            styles = [item.attrib[f"{{{ns['w']}}}val"] for item in xml.findall(".//w:pStyle", ns)]
+            assert {"Heading1", "Heading2", "Heading3"} <= set(styles)
+            visible = ''.join(item.text or '' for item in xml.findall(".//w:t", ns))
+            for value in ["12 345 ₽", "Договор | приложение", "ДлинноеЗначение" * 25,
+                          "https://example.org/report?x=1&y=2"]:
+                assert value in visible
+            assert digest in archive.read("docProps/core.xml").decode()
+        assert response.headers["x-source-sha256"] == digest
+        assert response.headers["x-content-sha256"] == hashlib.sha256(response.content).hexdigest()
+        assert client.get(route(project, run["id"], document["id"], "md")).content == data
 
 
 def test_exact_md_and_safe_html_do_not_execute_or_change_approval(tmp_path, claude):

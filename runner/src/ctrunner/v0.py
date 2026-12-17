@@ -20,6 +20,7 @@ from typing import Final, assert_never, final
 from ctrunner.config import DEFAULT_WORKSPACE
 from ctrunner.eventlog import Event
 from ctrunner.protocol import EventKind, JsonValue, ProtocolError
+from ctrunner.team import TrustedAgent, parse_agents, parse_contribution
 from ctrunner.turn_lifecycle import FailReason, LifecycleChange, TurnLiveness
 
 SCHEMA: Final = "events.v0"
@@ -35,6 +36,8 @@ _DEFAULT_ROLE: Final = "general-purpose"
 
 class EventType(StrEnum):
     RUN_ACCEPTED = "run.accepted"  # gateway
+    TEAM_OBSERVED = "team.observed"
+    TEAM_CONTRIBUTION = "team.contribution"  # bounded structured evidence; backend-only
     RUN_STARTED = "run.started"
     ROLE_STARTED = "role.started"
     ROLE_COMPLETED = "role.completed"
@@ -122,6 +125,12 @@ class _Write:
 
 @dataclass(slots=True)
 class _Run:
+    trusted_agents: tuple[TrustedAgent, ...] = ()
+    runtime_id: str | None = None
+    observed_names: tuple[str, ...] = ()
+    team_calls: set[str] = field(default_factory=set)
+    team_started: set[str] = field(default_factory=set)
+    team_finished: set[str] = field(default_factory=set)
     roles: dict[str, str] = field(default_factory=dict)  # tool_use_id → role_id, активные
     writes: dict[str, _Write] = field(default_factory=dict)  # tool_use_id → запись без ответа
     written: dict[str, _Write] = field(default_factory=dict)  # path → успешная запись
@@ -136,17 +145,31 @@ class Translator:
         self._root = project_root.rstrip("/")
         self._runs: dict[str, _Run] = {}
         self._liveness = TurnLiveness()
+        self._inventory: tuple[str, tuple[str, ...]] | None = None
 
-    def feed(self, event: Event) -> tuple[Draft, ...]:  # noqa: PLR0912 — по ветке на вид
+    def feed(self, event: Event) -> tuple[Draft, ...]:  # noqa: PLR0912 — journal event variants
         out = _Out(self._project_id, event)
         change = self._liveness.feed(event)
         match event.kind:
-            case EventKind.SESSION_STARTED | EventKind.ACCESS_DENIED:
+            case EventKind.SESSION_STARTED:
+                self._inventory = None  # a new SDK process must prove its own inventory
+            case EventKind.ACCESS_DENIED:
                 pass  # служебное и аудит: в публичную ленту не идут
             case EventKind.TURN_STARTED:
                 if change.started is not None:
-                    self._runs[change.started] = _Run()
+                    payload = _object(event.payload)
+                    self._runs[change.started] = _Run(
+                        trusted_agents=parse_agents(payload.get("trusted_agents"))
+                    )
                     out.emit(change.started, EventType.RUN_STARTED, {})
+                    run = self._runs[change.started]
+                    if run.trusted_agents and self._inventory is not None:
+                        runtime_id, names = self._inventory
+                        expected = {a.runtimeName for a in run.trusted_agents}
+                        if expected.issubset(names):
+                            run.runtime_id = runtime_id
+                            run.observed_names = tuple(sorted(expected))
+                            self._team_event(out, change.started, run, "inventory", None, None)
             case EventKind.SDK:
                 self._sdk(out, event)
             case EventKind.FORK_QUESTION:
@@ -185,15 +208,43 @@ class Translator:
         """Ход, который ещё не получил терминальное событие; иначе событие не публикуется."""
         return event.turn_id if self._liveness.live(event.turn_id) else None
 
-    def _sdk(self, out: "_Out", event: Event) -> None:
+    def _sdk(self, out: "_Out", event: Event) -> None:  # noqa: PLR0912 — SDK message variants
+        msg = _object(event.payload)
+        if msg.get("type") == "system" and msg.get("subtype") == "init":
+            names, runtime_id = msg.get("agents"), msg.get("session_id")
+            if isinstance(names, list) and isinstance(runtime_id, str) and runtime_id:
+                self._inventory = (runtime_id, tuple(n for n in names if isinstance(n, str)))
         if (run_id := self._live(event)) is None:
             return
-        run, msg = self._runs[run_id], _object(event.payload)
+        run = self._runs[run_id]
+        if msg.get("type") == "system" and msg.get("subtype") == "init" and run.trusted_agents:
+            names, runtime_id = msg.get("agents"), msg.get("session_id")
+            if isinstance(names, list) and isinstance(runtime_id, str) and runtime_id:
+                run.runtime_id = runtime_id
+                run.observed_names = tuple(
+                    a.runtimeName for a in run.trusted_agents if a.runtimeName in names
+                )
+                self._team_event(out, run_id, run, "inventory", None, None)
+            return
+        parent = msg.get("parent_tool_use_id")
+        if (
+            isinstance(parent, str)
+            and parent in run.roles
+            and parent in run.team_calls
+            and run.roles[parent] in run.observed_names
+            and parent not in run.team_started
+            and parent not in run.team_finished
+            and msg.get("type") in {"assistant", "user"}
+        ):
+            run.team_started.add(parent)
+            self._team_event(out, run_id, run, "started", parent, run.roles[parent])
         if msg.get("type") == "result":
             out.drafts.append(usage_draft(self._project_id, event))
             return
         parent = msg.get("parent_tool_use_id")
         author = run.roles.get(parent) if isinstance(parent, str) else None
+        if run.trusted_agents and parent is not None and author is None:
+            return  # uncorrelated child data cannot masquerade as root workflow output
         message = msg.get("message")
         blocks = message.get("content") if isinstance(message, dict) else None
         if not isinstance(blocks, list):
@@ -203,9 +254,25 @@ class Translator:
                 case "assistant":
                     self._assistant_block(out, run_id, run, author, block)
                 case "user":
-                    self._result_block(out, run_id, run, block)
+                    self._result_block(out, run_id, run, block, root=parent is None)
                 case _:
                     pass
+
+    def _team_event(  # noqa: PLR0913, PLR0917 — explicit observed identity
+        self, out: "_Out", run_id: str, run: _Run, kind: str, call: str | None, name: str | None
+    ) -> None:
+        if run.runtime_id is not None:
+            out.emit(
+                run_id,
+                EventType.TEAM_OBSERVED,
+                {
+                    "kind": kind,
+                    "runtimeId": run.runtime_id,
+                    "agents": list(run.observed_names),
+                    "callId": call,
+                    "agentName": name,
+                },
+            )
 
     def _assistant_block(
         self,
@@ -219,6 +286,8 @@ class Translator:
             block.get("text"), block.get("name"), block.get("id"), block.get("input")
         )  # fmt: skip
         if isinstance(text, str):
+            if run.trusted_agents and author is not None:
+                return  # child prose and control frames are never public workflow output
             if text.strip():
                 out.emit(run_id, EventType.MESSAGE_CREATED, {"role_id": author, "text": text})
             return
@@ -229,6 +298,10 @@ class Translator:
             role = args.get("subagent_type")
             role_id = role if isinstance(role, str) and role else _DEFAULT_ROLE
             run.roles[tool_id] = role_id
+            if (role_id in run.observed_names and author is None
+                    and tool_id not in run.team_finished):
+                run.team_calls.add(tool_id)
+                self._team_event(out, run_id, run, "sent", tool_id, role_id)
             title = args.get("description")
             out.emit(run_id, EventType.ROLE_STARTED, {
                 "role_id": role_id,
@@ -241,13 +314,27 @@ class Translator:
                 run.writes[tool_id] = _Write(path, author)
 
     def _result_block(
-        self, out: "_Out", run_id: str, run: _Run, block: Mapping[str, JsonValue]
+        self, out: "_Out", run_id: str, run: _Run, block: Mapping[str, JsonValue], *, root: bool
     ) -> None:
         tool_id = block.get("tool_use_id")
         if not isinstance(tool_id, str):
             return
         failed = block.get("is_error") is True
+        if tool_id in run.team_calls and not root:
+            return  # nested tool output cannot impersonate the root Agent result
         if (role_id := run.roles.pop(tool_id, None)) is not None:
+            if tool_id in run.team_calls and isinstance(block.get("is_error"), bool):
+                run.team_finished.add(tool_id)
+                self._team_event(
+                    out, run_id, run, "failed" if failed else "returned", tool_id, role_id
+                )
+                if not failed and tool_id in run.team_started and run.runtime_id is not None:
+                    contribution = parse_contribution(block.get("content"))
+                    if contribution is not None:
+                        out.emit(run_id, EventType.TEAM_CONTRIBUTION, {
+                            "runtimeId": run.runtime_id, "callId": tool_id, "agentName": role_id,
+                            "contribution": contribution.to_json(),
+                        })
             out.emit(run_id, EventType.ROLE_COMPLETED, {
                 "role_id": role_id,
                 "role_instance_id": self._opaque(tool_id),
@@ -287,12 +374,16 @@ class Translator:
             for run_id in change.closed:
                 out.emit(run_id, EventType.RUN_OUTCOME_UNKNOWN, {"code": reason.value})
         elif change.interrupted is not None:
-            out.emit(change.interrupted, EventType.PROGRESS_UPDATED,
-                     {"stage": Stage.INTERRUPTED.value})
+            out.emit(
+                change.interrupted, EventType.PROGRESS_UPDATED, {"stage": Stage.INTERRUPTED.value}
+            )
         elif change.closed and reason is not None:
             for run_id in change.closed:
-                out.emit(run_id, EventType.RUN_FAILED,
-                         {"code": reason.value, "retryable": _retryable(reason)})
+                out.emit(
+                    run_id,
+                    EventType.RUN_FAILED,
+                    {"code": reason.value, "retryable": _retryable(reason)},
+                )
 
     def _public_path(self, raw: JsonValue | None) -> str | None:
         """Путь относительно корня проекта; всё вне проекта (служебные каталоги) не публикуется."""
