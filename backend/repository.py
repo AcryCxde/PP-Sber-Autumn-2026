@@ -329,7 +329,7 @@ async def accept_run_in_transaction(
         if requested_context_mode == "resume" and conversation.context_state == "unavailable":
             raise RunAcceptanceError(
                 "conversation_context_unavailable",
-                "Сохранённый контекст Claude недоступен. Выполните явный сброс.",
+                "Сохранённый контекст недоступен. Выполните явный сброс.",
             )
         if conversation.next_message_seq == 0 and conversation.title == NEW_CONVERSATION_TITLE:
             conversation.title = make_title(content)
@@ -492,7 +492,7 @@ async def apply_run_context_reset(
     reset_message = Message(
         conversation_id=conversation.id, run_id=run.id, role="system", kind="context_reset",
         sequence=await _next_message_sequence(session, conversation.id),
-        content="Контекст Claude был явно сброшен.",
+        content="Контекст был явно сброшен.",
     )
     session.add(reset_message)
     await session.flush()
@@ -565,7 +565,7 @@ def _terminal_event_data(
         "schema_version": 1,
         "status": run.status,
         "error_code": code,
-        "message": MODEL_ERROR_MESSAGES.get(code, "Запрос Claude завершился с ошибкой."),
+        "message": MODEL_ERROR_MESSAGES.get(code, "Запрос ассистентом завершился с ошибкой."),
         "session_state": conversation.context_state,
         "retryable": code in {"claude_cli_failed", "result_error"},
         "can_reset_context": conversation.context_state == "unavailable",

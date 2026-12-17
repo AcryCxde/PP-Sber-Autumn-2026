@@ -210,7 +210,7 @@ def project_public_event_data(event_data: Mapping[str, Any]) -> dict[str, Any]:
             projected["error_code"] = (
                 code if code in SAFE_FAILURE_CODES else "claude_request_failed"
             )
-            projected["message"] = "Запрос Claude завершился с ошибкой."
+            projected["message"] = "Запрос ассистентом завершился с ошибкой."
         else:
             projected["status"] = "outcome_unknown"
             code = event_data.get("error_code")

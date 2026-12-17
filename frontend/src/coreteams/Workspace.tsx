@@ -108,7 +108,7 @@ function TransitionQuestion({ gate, onSave, onApprove, onRevise }: {
 const ERROR_TEXT: Record<string, string> = {
   cli_question_timeout: 'Время ожидания ответа истекло. Повторите этап, чтобы продолжить.',
   runner_question_unavailable: 'Команда не смогла открыть вопрос в текущем запуске. Повторите этап.',
-  claude_session_unavailable: 'Контекст Claude недоступен. Повторный запуск начнёт этап заново с полным заданием.',
+  claude_session_unavailable: 'Контекст недоступен. Повторный запуск начнёт этап заново с полным заданием.',
   gateway_busy: 'Сервер сейчас занят другими запусками.',
 };
 
@@ -126,7 +126,7 @@ export function TeamCards({ team }: { team: Role[] }) {
               <dd>{index < team.length - 1 ? `${team[index + 1].name} использует выводы в своей части.` : 'Фасилитатору — для объединения и согласования с вами.'}</dd>
             </div>
           </dl>
-          <small className="role-origin">{role.origin} · роль в задании Claude, не отдельный агент</small>
+          <small className="role-origin">{role.origin} · роль в задании ассистента, не отдельный агент</small>
         </article>
       ))}
     </div>
@@ -166,7 +166,7 @@ function StatusPanel({ project }: { project: Project }) {
       <section className="status-section">
         <p className="side-label">Стоимость проекта</p>
         <p className="eta">{formatCost(project)}</p>
-        <p className="eta">Считается по фактическим запускам Claude.</p>
+        <p className="eta">Считается по фактическим запускам.</p>
       </section>
       <details className="status-section">
         <summary>Что уже сделано</summary>
@@ -231,6 +231,9 @@ function Waiting({ project, onAnswer, connected, error }: {
     }}>
       <span className="tag amber">Нужен ваш ответ · работа на паузе</span>
       <h3>{question.header ? `${question.header}: ` : ''}{question.text}</h3>
+      {question.options.length > 0 && <p className="helper">
+        {question.multi_select ? 'Можно выбрать несколько вариантов.' : 'Выберите один вариант.'}
+      </p>}
       {question.options.length > 0 && <div className="choices" role="group" aria-label="Варианты ответа">
         {question.options.map((option) => (
           <button key={option.label} className="choice" type="button"
@@ -273,7 +276,7 @@ function RevisionForm({ onSubmit, onCancel }: { onSubmit: (text: string) => void
         <span>Ваше замечание</span>
         <textarea ref={ref} required maxLength={3000} value={text} onChange={(event) => setText(event.target.value)} placeholder="Опишите, что не подходит и какого изменения вы ждёте" />
       </label>
-      <p className="helper">Предыдущая версия сохранится. Доработка — ещё один запуск Claude по этому этапу.</p>
+      <p className="helper">Предыдущая версия сохранится. Доработка — ещё один запуск по этому этапу.</p>
       <div className="actions">
         <button className="button primary" type="submit">Подготовить новую версию</button>
         <button type="button" className="text-button" onClick={onCancel}>Отмена</button>
