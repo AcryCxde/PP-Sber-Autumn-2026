@@ -18,6 +18,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from backend.config import Settings
 from backend.product import ProductError
@@ -79,20 +80,160 @@ async def read_source(snapshot: SourceSnapshot, storage: ObjectStorage | None, l
     return data
 
 
+# Deliberate export subset, mirrored by the offline DOCX parser: ATX headings,
+# flat lists, pipe tables, fenced code, inline code/bold/emphasis and HTTP(S) links.
+# Unsupported Markdown (including raw HTML and images) remains visible inert text.
+_INLINE_MARKDOWN = re.compile(r"!?\[[^\[\]\n]+\]\([^\s()\[\]]*\)|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*")
+_HEADING = re.compile(r"^(#{1,6})\s+(.+)$")
+_LIST_ITEM = re.compile(r"^([-*+]|[0-9]{1,9}[.)])\s+(.+)$")
+_TABLE_SEPARATOR = re.compile(r":?-{3,}:?")
+
+
+def _safe_link(value: str) -> bool:
+    if re.search(r"[\s\x00-\x1f\x7f\\]", value):
+        return False
+    try:
+        parsed = urlsplit(value)
+        return (parsed.scheme.lower() in {"http", "https"} and bool(parsed.hostname)
+                and parsed.username is None and parsed.password is None)
+    except ValueError:
+        return False
+
+
+def _inline_html(text: str) -> str:
+    result = []
+    offset = 0
+    for token in _INLINE_MARKDOWN.finditer(text):
+        result.append(html.escape(text[offset:token.start()]))
+        value = token.group()
+        if value.startswith('`'):
+            result.append(f'<code>{html.escape(value[1:-1])}</code>')
+        elif value.startswith('**'):
+            result.append(f'<strong>{html.escape(value[2:-2])}</strong>')
+        elif value.startswith('*'):
+            result.append(f'<em>{html.escape(value[1:-1])}</em>')
+        elif value.startswith('['):
+            label, url = value[1:-1].split('](', 1)
+            if _safe_link(url):
+                result.append(f'<a href="{html.escape(url, quote=True)}" rel="noopener noreferrer">'
+                              f'{html.escape(label)}</a>')
+            else:
+                result.append(html.escape(value))
+        else:
+            result.append(html.escape(value))
+        offset = token.end()
+    result.append(html.escape(text[offset:]))
+    return ''.join(result)
+
+
+def _table_cells(line: str) -> list[str]:
+    # Only an unescaped pipe is structural; do not split an escaped value.
+    values = re.split(r"(?<!\\)\|", line.strip())
+    if values and values[0] == '':
+        values.pop(0)
+    if values and values[-1] == '':
+        values.pop()
+    return [value.strip().replace(r'\|', '|') for value in values]
+
+
+def _markdown_html(text: str) -> str:
+    lines = text.splitlines()
+    result: list[str] = []
+    index = 0
+
+    def table_start(position: int) -> bool:
+        if position + 1 >= len(lines) or '|' not in lines[position]:
+            return False
+        header, separator = _table_cells(lines[position]), _table_cells(lines[position + 1])
+        return bool(header) and len(header) == len(separator) and all(
+            _TABLE_SEPARATOR.fullmatch(cell) for cell in separator)
+
+    while index < len(lines):
+        value = lines[index].strip()
+        if not value:
+            index += 1
+            continue
+        fence = re.match(r"^(`{3,}|~{3,})", value)
+        if fence:
+            marker = fence[1]
+            index += 1
+            code = []
+            while index < len(lines) and not re.fullmatch(
+                    re.escape(marker[0]) + '{' + str(len(marker)) + r',}\s*', lines[index].strip()):
+                code.append(lines[index])
+                index += 1
+            index += 1
+            result.append('<pre><code>' + html.escape('\n'.join(code)) + '</code></pre>')
+        elif table_start(index):
+            rows = [_table_cells(lines[index])]
+            index += 2
+            while index < len(lines) and '|' in lines[index] and lines[index].strip():
+                rows.append(_table_cells(lines[index]))
+                index += 1
+            columns = max(map(len, rows))
+            rendered = []
+            for row_index, row in enumerate(rows):
+                tag = 'th' if row_index == 0 else 'td'
+                attrs = ' scope="col"' if row_index == 0 else ''
+                rendered.append('<tr>' + ''.join(
+                    f'<{tag}{attrs}>{_inline_html(cell)}</{tag}>'
+                    for cell in row + [''] * (columns - len(row))) + '</tr>')
+            result.append('<div class="table-scroll"><table><thead>' + rendered[0]
+                          + '</thead><tbody>' + ''.join(rendered[1:]) + '</tbody></table></div>')
+        elif heading := _HEADING.match(value):
+            level = len(heading[1])
+            result.append(f'<h{level}>{_inline_html(heading[2])}</h{level}>')
+            index += 1
+        elif item := _LIST_ITEM.match(value):
+            ordered = item[1][0].isdigit()
+            tag = 'ol' if ordered else 'ul'
+            start = f' start="{int(item[1][:-1])}"' if ordered else ''
+            result.append(f'<{tag}{start}>')
+            while index < len(lines):
+                item = _LIST_ITEM.match(lines[index].strip())
+                if item is None or item[1][0].isdigit() != ordered:
+                    break
+                result.append(f'<li>{_inline_html(item[2])}</li>')
+                index += 1
+            result.append(f'</{tag}>')
+        else:
+            paragraph = [value]
+            index += 1
+            while index < len(lines):
+                next_line = lines[index].strip()
+                if (not next_line or _HEADING.match(next_line) or _LIST_ITEM.match(next_line)
+                        or re.match(r"^(`{3,}|~{3,})", next_line) or table_start(index)):
+                    break
+                paragraph.append(next_line)
+                index += 1
+            result.append('<p>' + _inline_html(' '.join(paragraph)) + '</p>')
+    return ''.join(result)
+
+
 def html_document(data: bytes, title: str) -> bytes:
-    """Show all Markdown as escaped text, never active HTML, URLs, CSS or scripts."""
-    text = utf8_source(data)
+    """Render only allowlisted structure; never execute HTML or fetch resources."""
+    body = _markdown_html(utf8_source(data))
     return (
         '<!doctype html><html lang="ru"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; '
-        'style-src &#39;unsafe-inline&#39;; base-uri &#39;none&#39;; form-action &#39;none&#39;">'
+        'script-src &#39;none&#39;; style-src &#39;unsafe-inline&#39;; '
+        'base-uri &#39;none&#39;; form-action &#39;none&#39;">'
         f'<title>{html.escape(title)}</title><style>'
         'body{margin:0;background:#fff;color:#172c35;font:17px/1.6 system-ui,sans-serif}'
-        'main{max-width:880px;margin:auto;padding:32px 16px}'
-        'pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}'
-        '</style></head><body><main><pre>'
-        f'{html.escape(text)}</pre></main></body></html>'
+        'main{max-width:880px;margin:auto;padding:32px 16px;overflow-wrap:anywhere}'
+        'h1,h2,h3,h4,h5,h6{line-height:1.25;margin:1.4em 0 .6em;break-after:avoid}'
+        'h1{font-size:2em}h2{font-size:1.5em}h3{font-size:1.2em}'
+        'a{color:#145c85}li{margin:.25em 0}code{font: .9em/1.5 ui-monospace,monospace}'
+        'pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f5f6;padding:12px}'
+        '.table-scroll{max-width:100%;overflow-x:auto}table{width:100%;border-collapse:collapse;table-layout:fixed}'
+        'th,td{border:1px solid #becbd0;text-align:left;vertical-align:top;padding:8px;overflow-wrap:anywhere}'
+        'th{background:#edf2f4}thead{display:table-header-group}'
+        '@media print{@page{margin:18mm}body{font-size:11pt}main{max-width:none;padding:0}'
+        '.table-scroll{overflow:visible}pre{background:none}a{color:inherit;text-decoration:underline}'
+        'a[href]::after{content:" (" attr(href) ")";font-size:.85em}tr{break-inside:avoid}}'
+        '</style></head><body><main>'
+        f'{body}</main></body></html>'
     ).encode("utf-8")
 
 

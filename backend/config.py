@@ -2,9 +2,12 @@ from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from backend.product_research import ApprovedPublicQuery, public_url
 
 
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -69,6 +72,37 @@ class Settings(BaseSettings):
     # Explicit browser origin at the trusted edge; never infer it from forwarded headers.
     admin_public_origin: str | None = None
     runner_harness_diagnostics_enabled: bool = False
+    # Explicit operator authorization of a trusted search/read gateway.
+    product_research_enabled: bool = False
+    product_research_timeout_seconds: float = Field(default=10.0, gt=0, le=30)
+    product_research_gateway_origin: str | None = None
+    product_research_gateway_token: SecretStr | None = None
+    product_research_public_queries: dict[UUID, list[ApprovedPublicQuery]] = Field(default_factory=dict, repr=False)
+
+    @field_validator("product_research_gateway_origin")
+    @classmethod
+    def validate_research_origin(cls, value: str | None) -> str | None:
+        if not value:
+            return None
+        parsed = urlsplit(public_url(value))
+        if value != f"https://{parsed.hostname}":
+            raise ValueError("Research gateway must be an HTTPS origin without a path")
+        return value
+
+    @field_validator("product_research_gateway_token", mode="before")
+    @classmethod
+    def empty_research_token(cls, value: object) -> object:
+        return None if value == "" else value
+
+    @field_validator("product_research_public_queries")
+    @classmethod
+    def validate_research_catalog(
+        cls, catalog: dict[UUID, list[ApprovedPublicQuery]],
+    ) -> dict[UUID, list[ApprovedPublicQuery]]:
+        for queries in catalog.values():
+            if len(queries) > 3 or len({query.key for query in queries}) != len(queries):
+                raise ValueError("Research catalog allows up to three unique query keys per project")
+        return catalog
 
     @field_validator("admin_public_origin")
     @classmethod

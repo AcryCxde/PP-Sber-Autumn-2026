@@ -94,7 +94,7 @@ async function scenario(browser, { n, width, implementer, sufficient, answer }) 
     } });
     assert.equal(registration.status(), 201, await registration.text());
     const title = `Площадка, сценарий ${n}`;
-    await page.goto(new URL("/product/", base).href);
+    await page.goto(new URL("/product/?workflow=1", base).href);
     await page.getByRole("button", { name: "Начать свою задачу", exact: true }).click();
     const nextTour = page.getByRole("button", { name: "Дальше", exact: true });
     for (let step = 0; step < 4; step++) await nextTour.click();
@@ -222,7 +222,9 @@ async function scenario(browser, { n, width, implementer, sufficient, answer }) 
 
     const root = await page.request.get(new URL("/", base).href);
     assert.equal(root.status(), 200);
-    assert.match(await root.text(), /<title>Claude Web<\/title>/);
+    const classic = await root.text();
+    assert.match(classic, /<title>CoreTeams<\/title>/);
+    assert.doesNotMatch(classic, /src="\/product\/assets\//);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
     if (implementer) {

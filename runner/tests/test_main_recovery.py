@@ -13,7 +13,7 @@ from ctrunner.main import EX_STATE, halt_on_corrupt_state, resumable_session, ru
 from ctrunner.protocol import EventKind, MessageCmd
 from ctrunner.recovery import CLEAN, Continue, Recovery, ResumeMode
 from ctrunner.redact import Redactor
-from ctrunner.session import SdkClient
+from ctrunner.session import Exit, SdkClient, Session
 from ctrunner.state import EMPTY, OpenTurn, PersistedState, StateCorrupt
 
 SID = "749df2fe-1b50-4c46-92f3-e2cdf0ce322d"
@@ -99,6 +99,76 @@ async def drive(harness: Harness, state: PersistedState, *, resumable: str | Non
         open_client=harness.open,
         redact=lambda text: text.replace(SECRET, "***"),
     )
+
+
+async def test_clean_roster_boundary_closes_client_then_resumes_same_session_once() -> None:
+    from ctrunner.team import parse_agents  # noqa: PLC0415 — local fixture imports
+    from tests.test_team import reference  # noqa: PLC0415 — local fixture imports
+
+    cmd = MessageCmd(
+        "trusted",
+        "go",
+        tool_policy="read_only_business",
+        trusted_agents=parse_agents([reference()]),
+    )
+    pending = PersistedState(SID, None, None, 0, (cmd,))
+    opened = []
+    closed = []
+    built = []
+
+    class BoundarySession(Session):
+        def __init__(self, state):
+            self.initial = state
+            built.append(self)
+
+        async def run(self, client, recovery=CLEAN):
+            assert recovery == CLEAN
+            assert not closed or len(closed) == 1
+            return Exit.RECONFIGURE if len(built) == 1 else Exit.STOPPED
+
+        def reconfiguration_state(self):
+            return pending
+
+        def crash(self, error):
+            raise AssertionError(error)
+
+    @asynccontextmanager
+    async def open_client(session, resume):
+        opened.append(resume)
+        try:
+            yield object()
+        finally:
+            closed.append(resume)
+
+    assert (
+        await run_with_resume(
+            with_session(SID),
+            HEAD,
+            SID,
+            build_session=BoundarySession,
+            open_client=open_client,
+            redact=str,
+        )
+        == 0
+    )
+    assert opened == closed == [SID, SID]
+    assert built[1].initial == pending
+
+
+async def test_trusted_roster_resume_failure_never_falls_back_to_fresh() -> None:
+    from ctrunner.team import parse_agents  # noqa: PLC0415 — local fixture imports
+    from tests.test_team import reference  # noqa: PLC0415 — local fixture imports
+
+    cmd = MessageCmd(
+        "trusted",
+        "go",
+        tool_policy="read_only_business",
+        trusted_agents=parse_agents([reference()]),
+    )
+    state = PersistedState(SID, None, None, 0, (cmd,))
+    harness = Harness(connect_fails={SID})
+    assert await drive(harness, state, resumable=SID) == 1
+    assert harness.opened == [SID]
 
 
 async def test_resume_is_used_when_it_connects() -> None:

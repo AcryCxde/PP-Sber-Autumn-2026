@@ -29,6 +29,10 @@ def initialize(db: sqlite3.Connection) -> None:
         end_public_seq INTEGER, state TEXT NOT NULL CHECK(state IN ('pending','active','closed')));
       CREATE UNIQUE INDEX IF NOT EXISTS diagnostic_one_open
         ON diagnostic_segments(project,transport_run) WHERE state IN ('pending','active');
+      CREATE TABLE IF NOT EXISTS diagnostic_continuations (
+        command_id TEXT PRIMARY KEY, backend_run TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS diagnostic_continuations_backend
+        ON diagnostic_continuations(backend_run);
       CREATE TABLE IF NOT EXISTS diagnostic_sources (
         source_event_id TEXT PRIMARY KEY, project TEXT NOT NULL, transport_run TEXT NOT NULL,
         command_id TEXT, source_journal_seq INTEGER NOT NULL, source_public_seq INTEGER NOT NULL);

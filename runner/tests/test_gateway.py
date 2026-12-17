@@ -45,7 +45,14 @@ def test_hello_shape() -> None:
     assert msg == {"v": 1, "type": "hello", "project_id": "demo-a", "runner_version": "0.1.0",
                    "session_id": None, "last_seq": 41,
                    "capabilities": {"docx_export_v1": True,
-                                    "read_only_preparation_v1": True}}  # fmt: skip
+                                    "read_only_preparation_v1": True,
+                                    "preliminary_analysis_frames_v1": True,
+                                    "separated_preparation_v1": True,
+                                    "read_only_business_v1": True,
+                                    "write_business_v1": True,
+                                    "independent_review_v1": True,
+                                    "trusted_team_v1": True,
+                                    "trusted_team_domains_v1": True}}  # fmt: skip
 
 
 def test_parse_welcome() -> None:

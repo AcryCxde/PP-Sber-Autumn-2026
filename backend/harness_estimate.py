@@ -66,7 +66,8 @@ def wrapper(observation: dict) -> dict:
                                 event_id=frame["source_event_id"], previous=None)
     return {"storage_schema": "harness_estimate.v1", "estimate": estimate,
             "diagnostic_id": frame["diagnostic_id"], "lineage": observation["lineage"],
-            "source_order": observation["source_order"]}
+            "source_order": observation["source_order"],
+            **({"physical_lineage": observation["physical_lineage"]} if "physical_lineage" in observation else {})}
 
 
 def monotonic(previous: object, candidate: dict) -> dict:
@@ -76,7 +77,10 @@ def monotonic(previous: object, candidate: dict) -> dict:
         raise ValueError("harness_lineage_conflict")
     if previous.get("lineage") != candidate["lineage"]:
         raise ValueError("harness_lineage_conflict")
-    old, new = previous["source_order"]["public_seq"], candidate["source_order"]["public_seq"]
+    # Multi-turn preparations keep root lineage but transport public seq resets per
+    # physical turn; journal seq is monotonic for their shared project session.
+    order = "journal_seq" if previous.get("physical_lineage") or candidate.get("physical_lineage") else "public_seq"
+    old, new = previous["source_order"][order], candidate["source_order"][order]
     if new < old:
         return previous
     if new == old and previous != candidate:

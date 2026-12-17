@@ -27,8 +27,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.model_routing import MODEL_ERROR_MESSAGES, RETRYABLE_MODEL_ERRORS
 from backend.models import Artifact, ArtifactApproval, ArtifactExport, Event, ProductRun, Project, ProjectRun, Run
 from backend.product_facilitation import (
-    FACILITATION_STAGE, MAX_PREPARATION_RETRIES, PREPARATION_ERRORS, FacilitatorPlan,
+    FACILITATION_STAGE, MAX_PREPARATION_RETRIES, PREPARATION_ERRORS, PREPARATION_ERROR_MESSAGES, FacilitatorPlan,
 )
+from backend.product_workflow import PreliminaryAnalysis
+from backend.product_research import ResearchSnapshot
 from backend.public_events import project_public_event_data
 from backend.repository import ACTIVE_RUN_STATUSES, TERMINAL_RUN_STATUSES
 
@@ -78,11 +80,12 @@ TERMINAL_STATUSES = {"completed", "failed", "outcome_unknown"}
 class ProductError(Exception):
     """Отказ с кодом контракта V2: клиент различает unknown_fork, version_conflict и т. п."""
 
-    def __init__(self, status_code: int, code: str, message: str):
+    def __init__(self, status_code: int, code: str, message: str, details: dict[str, Any] | None = None):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.details = details
 
 
 def request_hash(body: dict[str, Any]) -> str:
@@ -363,6 +366,7 @@ class DocumentVersion:
     # Файл версии для скачивания; None — целиком его скачать нельзя.
     file: dict[str, Any] | None = None
     exports: list[dict[str, Any]] = field(default_factory=list)
+    review: dict[str, Any] | None = None
 
     def public(self) -> dict[str, Any]:
         public = {
@@ -379,6 +383,8 @@ class DocumentVersion:
             public["file"] = self.file
         if self.exports:
             public["exports"] = self.exports
+        if self.review is not None:
+            public["review"] = self.review
         return public
 
 
@@ -392,6 +398,11 @@ class Chain:
     facilitation: bool = False
     facilitated_execution: bool = False
     role_events: list[Event] = field(default_factory=list)
+
+    @property
+    def preliminary_analysis(self) -> "PreliminaryAnalysis | None":
+        values = [value for link, _ in self.links for value in (link.confirmed_answer or {}).get("preliminaryAnalyses", [])]
+        return PreliminaryAnalysis.model_validate(values[-1]) if values else None
 
     @property
     def facilitator_plan(self) -> FacilitatorPlan | None:
@@ -452,6 +463,19 @@ class Chain:
             return "outcome_unknown"
         return "failed"
 
+    def research(self) -> ResearchSnapshot | None:
+        saved = next(((link.confirmed_answer or {}).get('research') for link, _ in self.links
+                      if (link.confirmed_answer or {}).get('research')), None)
+        return ResearchSnapshot.model_validate(saved) if saved is not None else None
+
+    def can_retry_research(self) -> bool:
+        if (not self.facilitation or self.facilitator_plan is None or self.product.workflow_input is None
+                or self.product.workflow_input.get('sourcePolicy') != 'public_allowed'
+                or sum(link.kind == 'retry' for link, _ in self.links) >= MAX_PREPARATION_RETRIES):
+            return False
+        research = self.research()
+        return research is not None and research.state in {'partial', 'blocked'} and bool(research.reasons)
+
     def snapshot(self) -> dict[str, Any]:
         messages: list[dict[str, Any]] = []
         for link, run in self.links:
@@ -489,7 +513,8 @@ class Chain:
                 text = (
                     "Исход запуска неизвестен: проверьте сохранённые документы."
                     if run.status == "outcome_unknown"
-                    else MODEL_ERROR_MESSAGES.get(run.error_code or "", f"Запуск завершился ошибкой ({run.error_code or 'без кода'}).")
+                    else PREPARATION_ERROR_MESSAGES.get(run.error_code or "")
+                    or MODEL_ERROR_MESSAGES.get(run.error_code or "", f"Запуск завершился ошибкой ({run.error_code or 'без кода'}).")
                 )
                 messages.append({
                     "id": f"{run.id}:end",
@@ -503,6 +528,8 @@ class Chain:
             # Растёт с каждым событием любого запуска цепочки и с каждым новым запуском.
             "revision": sum(
                 run.next_event_seq + len((link.confirmed_answer or {}).get("cliAnswers", {}))
+                + len((link.confirmed_answer or {}).get("preliminaryAnalyses", []))
+                + (link.confirmed_answer or {}).get('research', {}).get('revision', 0)
                 for link, run in self.links
             ) + len(self.links),
             "status": self.status(),
@@ -528,11 +555,25 @@ class Chain:
             snapshot["roleEvents"] = role_events
         if self.facilitation:
             snapshot["facilitation"] = True
+            if self.product.workflow_input is not None:
+                snapshot["workflowVersion"] = 2
+                research = self.research()
+                if research is not None:
+                    if research.state == 'running' and self.last is not None and self.last.status in TERMINAL_RUN_STATUSES:
+                        research = research.model_copy(update={'state': 'outcome_unknown'})
+                    snapshot['research'] = research.model_dump(exclude={'queryVersions'})
+                if self.can_retry_research() and self.last is not None:
+                    snapshot['retryAttemptId'] = self.last.id
+                if self.preliminary_analysis is not None:
+                    snapshot["preliminaryAnalysis"] = self.preliminary_analysis.model_dump()
+                    snapshot["analysisId"] = (self.links[-1][0].confirmed_answer or {}).get("analysisId")
             if self.facilitator_plan is not None:
-                snapshot["facilitatorPlan"] = self.facilitator_plan.model_dump()
+                snapshot["facilitatorPlan"] = self.facilitator_plan.model_dump(exclude_none=True)
         if self.last is not None and self.last.error_code:
             snapshot["errorCode"] = self.last.error_code
             retryable = RETRYABLE_MODEL_ERRORS | (PREPARATION_ERRORS if self.facilitation else frozenset())
+            if self.product.workflow_phase and sum(link.kind == "retry" for link, _ in self.links) < MAX_PREPARATION_RETRIES:
+                retryable |= {"workflow_phase_invalid"}
             if (self.last.status == "failed" and self.last.error_code in retryable
                     and (not self.facilitation or sum(link.kind == "retry" for link, _ in self.links) < MAX_PREPARATION_RETRIES)):
                 snapshot["retryAttemptId"] = self.last.id
@@ -593,8 +634,9 @@ async def load_workspace(session: AsyncSession, project: Project) -> Workspace:
         facilitated_execution=(project.product or {}).get("workflow") == "facilitated" and item.stage_id != FACILITATION_STAGE,
     ) for item in products}
     rows = (await session.execute(
-        select(ProjectRun, Run)
+        select(ProjectRun, Run, Project.workflow_state)
         .join(Run, Run.id == ProjectRun.run_id)
+        .join(Project, Project.id == ProjectRun.project_id)
         .where(
             ProjectRun.project_id == project.id,
             ProjectRun.product_run_id.in_(list(chains)),
@@ -602,8 +644,15 @@ async def load_workspace(session: AsyncSession, project: Project) -> Workspace:
         )
         .order_by(ProjectRun.created_at, Run.id)
     )).all() if chains else []
+    # The ownership read may precede phase finalization under READ COMMITTED.
+    # Read phase evidence in the *same statement snapshot* as Run.status, rather
+    # than pairing a completed Run with stale project history and no documents.
+    # No lock or write on GET; set_committed_value doesn't dirty the aggregate.
+    if project.workflow_version == 2 and rows:
+        from sqlalchemy.orm.attributes import set_committed_value
+        set_committed_value(project, "workflow_state", rows[0][2])
     owner: dict[str, Chain] = {}
-    for link, run in rows:
+    for link, run, _ in rows:
         chains[link.product_run_id].links.append((link, run))
         owner[run.id] = chains[link.product_run_id]
     if owner:
@@ -674,11 +723,32 @@ async def load_workspace(session: AsyncSession, project: Project) -> Workspace:
             if document is None:
                 continue
             stage_id, document_id = document
+            if project.workflow_version == 2:
+                # A file is not a phase result: only the producing phase's canonical
+                # stage document is visible. Early result.md stays private forever.
+                phase = chain.product.workflow_phase
+                if stage_id != chain.product.stage_id or document_id != stage_id:
+                    continue
+                if phase in {"understand", "options", "additional"}:
+                    trusted = any(item.get("type") == "phase_completed" and item.get("runId") == chain.product.id
+                                  and item.get("phase") == phase and item.get("artifactId") == f"a{artifact.id}"
+                                  and item.get("sourceSha256") == artifact.sha256
+                                  for item in (project.workflow_state or {}).get("history", []))
+                    if not trusted:
+                        continue
+                elif phase == "result":
+                    snapshot = chain.product.workflow_input or {}
+                    if not snapshot.get("selection") or not snapshot.get("clarifications"):
+                        continue
+                else:
+                    continue
             key = (stage_id, document_id)
             versions[key] = versions.get(key, 0) + 1
             content = artifact.content or ""
             name = artifact.path.rsplit("/", 1)[-1]
+            from backend.product_workflow import result_review
             chain.documents.append(DocumentVersion(
+                review=result_review(project, chain.product, artifact, versions[key]) if project.workflow_version == 2 and chain.product.workflow_phase == "result" else None,
                 id=f"a{artifact.id}",
                 document_id=document_id,
                 stage_id=stage_id,

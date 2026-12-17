@@ -1,3 +1,6 @@
+import { parseTeam, type Team, type TeamOperation } from "./team.ts";
+import { parseWorkflow, parseWorkflowOperation, mergeWorkflow, type WorkflowState, type WorkflowOperation } from "./workflow.ts";
+import { parsePreliminaryAnalysis, parseResearch, validatePreparationChange, type PreliminaryAnalysis, type Research } from "./preparation.ts";
 export const IDENTITY =
   "Рабочее пространство с AI-командой для сложных задач вне одной экспертизы";
 export const KEY = "coreteams-product-workspace:v2";
@@ -46,7 +49,7 @@ export const QUESTIONS = [
   "Какие ограничения и критерии успеха важны?",
 ];
 export type OutputFormat = "md" | "docx";
-export type Stage = { id: string; title: string; goal: string };
+export type Stage = { id: string; title: string; goal: string; purpose?: "understand" | "options" | "result" | "additional" };
 export const FACILITATION_STAGE = "facilitation";
 export type FacilitatorPlan = { summary: string; unknowns: string[]; stages: Stage[] };
 export type InputFile = {
@@ -85,6 +88,8 @@ export type Artifact = {
   /** Original file kept by the server (object storage); absent when it can't be downloaded whole. */
   file?: ArtifactFile;
   exports?: ArtifactExport[];
+  review?: { projectId: string; producingRunId: string; artifactId: string; version: number; sourceSha256: string;
+    state: "ready" | "needs_revision" | "research_blocked"; reasons: string[]; missing: string[]; sourceIds: string[]; reviewerAssignmentId?: string };
 };
 export type ArtifactFile = { name: string; sizeBytes: number | null; contentType: string; downloadUrl: string };
 export type Usage = {
@@ -110,6 +115,10 @@ export type Run = {
   sourceArtifactId?: string;
   facilitation?: true;
   facilitatorPlan?: FacilitatorPlan;
+  workflowVersion?: 2;
+  preliminaryAnalysis?: PreliminaryAnalysis;
+  analysisId?: string | null;
+  research?: Research;
   messages: Message[];
   artifacts: Artifact[];
   roleEvents?: RoleEvent[];
@@ -172,6 +181,15 @@ export type Project = {
   step: number;
   serverId?: string;
   workflow?: "facilitated";
+  workflowVersion?: 2;
+  persona?: "decision_owner" | "implementer";
+  sourcePolicy?: "public_allowed" | "materials_only";
+  workflowState?: WorkflowState;
+  registeredTeam?: Team;
+  teamPending?: TeamOperation;
+  competenceDraft?: string;
+  workflowPending?: WorkflowOperation;
+  workflowDraft?: { optionsVersion: number; text: string };
   acceptedFacilitationRunId?: string;
   /** Original stage wording is frozen for the server's brief comparison. */
   preparationStages?: Stage[];
@@ -320,7 +338,8 @@ export function parseFacilitatorPlan(v: unknown): FacilitatorPlan {
       v.unknowns.some(item => !text(item, 1000)) || !Array.isArray(v.stages) ||
       v.stages.length < 1 || v.stages.length > MAX_PLAN_STAGES ||
       v.stages.some(s => !obj(s) || !nonempty(s.id) || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(s.id) ||
-        s.id === FACILITATION_STAGE || !text(s.title, 200) || !text(s.goal, 1000)) ||
+        s.id === FACILITATION_STAGE || !text(s.title, 200) || !text(s.goal, 1000) ||
+        (s.purpose !== undefined && !["understand", "options", "result", "additional"].includes(String(s.purpose)))) ||
       new Set(v.stages.map(s => s.id)).size !== v.stages.length)
     throw new Error("Сервис не подтвердил корректный план фасилитатора");
   return { summary: v.summary as string, unknowns: [...v.unknowns], stages: copyStages(v.stages) };
@@ -344,6 +363,15 @@ export function parseRun(v: unknown): Run {
       (v.facilitation === true && v.stageId !== FACILITATION_STAGE) ||
       (v.facilitatorPlan !== undefined && (v.facilitation !== true || v.status !== "completed")))
     throw new Error("Некорректный запуск подготовки");
+  if ((v.workflowVersion !== undefined && (v.workflowVersion !== 2 || v.facilitation !== true)) ||
+    (["research", "preliminaryAnalysis", "analysisId"].some(key => v[key] !== undefined) && v.workflowVersion !== 2))
+    throw Error("Несовместимая версия подготовки");
+  const research = v.research !== undefined ? parseResearch(v.research) : undefined;
+  const preliminaryAnalysis = v.preliminaryAnalysis !== undefined ? parsePreliminaryAnalysis(v.preliminaryAnalysis, research) : undefined;
+  const dependent = v.status === "completed" || isWaiting(v as Run);
+  if (v.workflowVersion === 2 && ((dependent && !preliminaryAnalysis) ||
+    (v.analysisId != null && (!preliminaryAnalysis || v.analysisId !== preliminaryAnalysis.id)) ||
+    (dependent && v.analysisId !== preliminaryAnalysis?.id))) throw Error("Вопрос или план не связан с сохранённым разбором");
   const facilitatorPlan = v.facilitation === true && v.status === "completed"
     ? parseFacilitatorPlan(v.facilitatorPlan) : undefined;
   if (v.facilitation === true && v.artifacts.length)
@@ -390,6 +418,16 @@ export function parseRun(v: unknown): Run {
       (a.file !== undefined && !validFile(a.file))
     )
       throw new Error("Некорректная версия артефакта");
+    if (a.review !== undefined) {
+      const r = a.review;
+      if (!obj(r) || !nonempty(r.projectId) || r.producingRunId !== v.id || r.artifactId !== a.id || r.version !== a.version ||
+        !str(r.sourceSha256) || !/^[0-9a-f]{64}$/.test(r.sourceSha256) ||
+        !["ready", "needs_revision", "research_blocked"].includes(String(r.state)) ||
+        [r.reasons, r.missing, r.sourceIds].some(items => !Array.isArray(items) || items.length > 64 || !items.every(nonempty)) ||
+        (r.reviewerAssignmentId !== undefined && !nonempty(r.reviewerAssignmentId)) ||
+        (r.state === "ready" && (!r.reviewerAssignmentId || (r.reasons as string[]).length || (r.missing as string[]).length)))
+        throw Error("Проверка результата не соответствует сохранённой версии");
+    }
     if (a.exports !== undefined) {
       if (!Array.isArray(a.exports) || a.exports.some((e: unknown) =>
         !obj(e) || !nonempty(e.id) || !outputFormat(e.requestedFormat) ||
@@ -443,7 +481,9 @@ export function parseRun(v: unknown): Run {
       throw new Error("Затраты без валюты");
   }
   if (v.errorCode !== undefined && !nonempty(v.errorCode)) throw new Error("Некорректный код ошибки запуска");
-  if (v.retryAttemptId !== undefined && (v.status !== "failed" || !nonempty(v.retryAttemptId)))
+  const retryResearch = v.status === "completed" && v.workflowVersion === 2 && v.facilitation === true &&
+    Boolean(facilitatorPlan) && research && ["partial", "blocked"].includes(research.state) && research.reasons.length > 0;
+  if (v.retryAttemptId !== undefined && ((v.status !== "failed" && !retryResearch) || !nonempty(v.retryAttemptId)))
     throw new Error("Некорректная попытка повтора");
   if (v.retryCount !== undefined && (!Number.isSafeInteger(v.retryCount) || Number(v.retryCount) < 1))
     throw new Error("Некорректное число повторов");
@@ -457,6 +497,10 @@ export function parseRun(v: unknown): Run {
     stageId: v.stageId,
     ...(v.facilitation === true ? { facilitation: true as const } : {}),
     ...(facilitatorPlan ? { facilitatorPlan } : {}),
+    ...(v.workflowVersion === 2 ? { workflowVersion: 2 as const } : {}),
+    ...(preliminaryAnalysis ? { preliminaryAnalysis } : {}),
+    ...(v.analysisId !== undefined ? { analysisId: v.analysisId as string | null } : {}),
+    ...(research ? { research } : {}),
     outputFormat: (v.outputFormat as OutputFormat | undefined) ?? "md",
     ...(question ? { question } : {}),
     ...(v.progress ? { progress: v.progress as Run["progress"] } : {}),
@@ -468,12 +512,22 @@ export function parseRun(v: unknown): Run {
     ...(usage ? { usage } : {}),
   };
 }
+function validateReviewChange(previous: Artifact["review"], incoming: Artifact["review"]) {
+  if (!previous || !incoming || JSON.stringify(previous) === JSON.stringify(incoming)) return;
+  if (["projectId", "producingRunId", "artifactId", "version", "sourceSha256"].some(key =>
+    previous[key as keyof typeof previous] !== incoming[key as keyof typeof incoming]) || previous.reviewerAssignmentId || !incoming.reviewerAssignmentId)
+    throw Error("Изменилась проверка сохранённой версии");
+}
 export function mergeRun(p: Project, run: Run): Project {
+  if (run.preliminaryAnalysis?.sourceIds.some(id => id.startsWith("material:") &&
+    !p.files.some(file => `material:${file.uploadedId}:${file.sha256}` === id))) throw Error("Разбор ссылается на неподтверждённый материал");
+  if (run.artifacts.some(a => a.review && a.review.projectId !== p.serverId)) throw Error("Проверка результата относится к другому проекту");
   const historical = (p.runs || []).flatMap(r => r.artifacts);
   for (const a of run.artifacts) {
     const existing = historical.find(old => old.id === a.id);
     if (existing) {
-      const withoutExports = (value: Artifact) => ({ ...value, exports: undefined });
+      const withoutExports = (value: Artifact) => ({ ...value, exports: undefined, review: undefined });
+      validateReviewChange(existing.review, a.review);
       if (JSON.stringify(withoutExports(a)) !== JSON.stringify(withoutExports(existing)))
         throw new Error("Изменилась историческая версия документа");
       const priorExports = new Map(existing.exports?.map(item => [item.id, item]) || []);
@@ -504,12 +558,14 @@ export function mergeRun(p: Project, run: Run): Project {
   if (run.outputFormat !== (run.facilitation ? "md" : p.outputFormat))
     throw new Error("Сервис изменил формат результата");
   if (p.run && run.revision < p.run.revision) return p;
+  if (p.run && run.workflowVersion !== p.run.workflowVersion) throw Error("Изменилась версия подготовки");
+  if (p.run) validatePreparationChange(p.run, run);
   const confirmationCorrection = confirmationPending(p.run) && run.revision > p.run!.revision &&
     (run.status === "completed" ||
       (run.status === "waiting_for_input" && Boolean(run.question)) ||
       confirmationPending(run) ||
       (run.status === "outcome_unknown" && run.errorCode === "artifact_confirmation_failed"));
-  const retryTransition = p.run?.status === "failed" && Boolean(p.run.retryAttemptId) &&
+  const retryTransition = p.run && ["failed", "completed"].includes(p.run.status) && Boolean(p.run.retryAttemptId) &&
     run.revision > p.run.revision && (run.retryCount ?? 0) > (p.run.retryCount ?? 0);
   const terminalChange = confirmationCorrection || retryTransition;
   if (isTerminal(p.run) && !terminalChange && (run.status !== p.run!.status || run.revision !== p.run!.revision))
@@ -519,6 +575,7 @@ export function mergeRun(p: Project, run: Run): Project {
   const artifacts = new Map(p.run?.artifacts.map((a) => [a.id, a]) || []);
   for (const a of run.artifacts) {
     const old = artifacts.get(a.id);
+    validateReviewChange(old?.review, a.review);
     if (
       old &&
       (old.documentId !== a.documentId ||
@@ -535,7 +592,7 @@ export function mergeRun(p: Project, run: Run): Project {
         throw new Error("Сервис изменил уже существующий экспорт");
       exports.set(item.id, item);
     }
-    artifacts.set(a.id, { ...old, ...a, ...(exports.size ? { exports: [...exports.values()] } : {}) });
+    artifacts.set(a.id, { ...old, ...a, ...(old?.review && !a.review ? { review: old.review } : {}), ...(exports.size ? { exports: [...exports.values()] } : {}) });
   }
   const messages = new Map(p.run?.messages.map((m) => [m.id, m]) || []);
   const roleEvents = new Map(p.run?.roleEvents?.map(e => [e.id, e]) || []);
@@ -551,10 +608,12 @@ export function mergeRun(p: Project, run: Run): Project {
     messages.set(m.id, m);
   }
   if (isTerminal(p.run) && !terminalChange && (run.errorCode !== p.run!.errorCode || run.retryAttemptId !== p.run!.retryAttemptId ||
-      run.retryCount !== p.run!.retryCount || JSON.stringify([...artifacts.values()]) !== JSON.stringify(p.run!.artifacts) ||
+      run.retryCount !== p.run!.retryCount || JSON.stringify([...artifacts.values()].map(a => ({ ...a, review: undefined }))) !== JSON.stringify(p.run!.artifacts.map(a => ({ ...a, review: undefined }))) ||
       JSON.stringify([...messages.values()]) !== JSON.stringify(p.run!.messages) ||
       run.stageId !== p.run!.stageId || JSON.stringify(run.usage) !== JSON.stringify(p.run!.usage) ||
       JSON.stringify(run.facilitatorPlan) !== JSON.stringify(p.run!.facilitatorPlan) ||
+      JSON.stringify(run.preliminaryAnalysis) !== JSON.stringify(p.run!.preliminaryAnalysis) ||
+      JSON.stringify(run.research) !== JSON.stringify(p.run!.research) || run.analysisId !== p.run!.analysisId ||
       JSON.stringify(run.progress) !== JSON.stringify(p.run!.progress) ||
       JSON.stringify([...roleEvents.values()]) !== JSON.stringify(p.run!.roleEvents || []) ||
       run.parentRunId !== p.run!.parentRunId || run.sourceArtifactId !== p.run!.sourceArtifactId))
@@ -569,6 +628,37 @@ export function mergeRun(p: Project, run: Run): Project {
     },
     updatedAt: new Date().toISOString(),
   };
+}
+// Receipt observation must follow a successful durable draft write, never a stale response.
+export function persistRunReceipt(p: Project, run: Run, persist: (next: Project) => boolean, observe: (projectId: string, run: Run) => void): boolean {
+  const next = mergeRun(p, run);
+  if (next === p || !persist(next)) return false;
+  observe(p.id, next.run!);
+  return true;
+}
+export function mergeWorkflowProject(p: Project, state: WorkflowState, incoming?: Run): Project {
+  if (p.workflowVersion !== 2) throw Error("Состояние не относится к версии проекта");
+  const workflowState = mergeWorkflow(p.workflowState, state);
+  if (workflowState !== state) return p;
+  let next: Project = { ...p, workflowState };
+  if (state.phase !== "preparation" && state.preparationRunId && !p.acceptedFacilitationRunId) {
+    const preparation = projectRuns(p).find(r => r.id === state.preparationRunId);
+    if (!preparation?.facilitatorPlan || preparation.preliminaryAnalysis?.id !== state.analysisId)
+      throw Error("Состояние не связано с подготовкой проекта");
+    next = { ...next, acceptedFacilitationRunId: preparation.id, preparationStages: p.preparationStages || copyStages(p.stages),
+      stages: copyStages(preparation.facilitatorPlan.stages) };
+  }
+  if (incoming) {
+    if (incoming.id !== state.activeRunId && !(state.activeRunId === null && (incoming.id === p.run?.id ||
+      state.history.some(item => item.type === "phase_completed" && item.runId === incoming.id))))
+      throw Error("Запуск не соответствует состоянию задачи");
+    if (p.run?.id !== incoming.id) {
+      if (p.run && !isTerminal(p.run)) throw Error("Прежний запуск ещё не завершён");
+      next = { ...next, runs: projectRuns(p), run: undefined };
+    }
+    next = mergeRun(next, incoming);
+  }
+  return next;
 }
 export function restartFacilitation(p: Project): Project {
   const run = p.run;
@@ -702,6 +792,18 @@ export function readProjects(value: string | null): Project[] {
         v.preparationStages.length !== v.stages.length || v.preparationStages.some((s, i) =>
           !obj(s) || s.id !== (v.stages as Stage[])[i].id || !nonempty(s.title) || !nonempty(s.goal))))
       throw new Error("Некорректные исходные этапы");
+    if (v.workflowVersion !== undefined && (v.workflowVersion !== 2 || v.workflow !== "facilitated" ||
+      !["decision_owner", "implementer"].includes(String(v.persona)) || !["public_allowed", "materials_only"].includes(String(v.sourcePolicy))))
+      throw Error("Некорректная версия пути проекта");
+    if ((v.workflowState !== undefined || v.workflowPending !== undefined) && v.workflowVersion !== 2) throw Error("Состояние не относится к версии проекта");
+    if (v.workflowState !== undefined) v.workflowState = parseWorkflow(v.workflowState);
+    if (v.registeredTeam !== undefined) v.registeredTeam = parseTeam(v.registeredTeam);
+    if (v.competenceDraft !== undefined && !str(v.competenceDraft)) throw Error("Некорректный черновик компетенции");
+    if (v.teamPending !== undefined && (!obj(v.teamPending) || !nonempty(v.teamPending.requestId) || !nonempty(v.teamPending.competence) || v.teamPending.competence.length > 200 ||
+      v.teamPending.source !== "team_note" || v.teamPending.intent !== "add")) throw Error("Некорректный запрос участника");
+    if (v.workflowPending !== undefined) v.workflowPending = parseWorkflowOperation(v.workflowPending);
+    if (v.workflowDraft !== undefined && (!obj(v.workflowDraft) || !Number.isSafeInteger(v.workflowDraft.optionsVersion) || Number(v.workflowDraft.optionsVersion) < 1 || !str(v.workflowDraft.text)))
+      throw Error("Некорректное уточнение вариантов");
     const p = v as Project;
     p.outputFormat = outputFormat(v.outputFormat) ? v.outputFormat : "md";
     const migrateRun = (r: unknown): Run => {
@@ -746,6 +848,7 @@ export function projectPayload(p: Project) {
   return {
     clientProjectId: p.id,
     ...(p.workflow ? { workflow: p.workflow } : {}),
+    ...(p.workflowVersion === 2 ? { workflowVersion: 2, persona: p.persona, sourcePolicy: p.sourcePolicy } : {}),
     title: p.title,
     goal: p.goal,
     context: p.context,

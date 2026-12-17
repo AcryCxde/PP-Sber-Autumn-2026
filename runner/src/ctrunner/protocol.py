@@ -1,10 +1,16 @@
 """Общие типы протокола: JSON, команды к runner и виды событий журнала."""
 
+from __future__ import annotations
+
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final, final
+from typing import TYPE_CHECKING, Final, final
+
+if TYPE_CHECKING:
+    from ctrunner.review import ReviewSnapshot
+    from ctrunner.team import TrustedAgent
 
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 
@@ -33,12 +39,40 @@ class MessageCmd:
     input_files: tuple[str, ...] = ()  # пути относительно /workspace/project
     output: OutputSpec | None = None
     tool_policy: str | None = None
+    business_output_path: str | None = None
+    trusted_agents: tuple[TrustedAgent, ...] = ()
+    review_snapshot: ReviewSnapshot | None = None
 
     def __post_init__(self) -> None:
-        if self.tool_policy not in (None, "read_only_preparation"):
+        if (self.tool_policy == "independent_review") != (self.review_snapshot is not None):
+            raise ProtocolError("review snapshot requires independent policy")
+        if self.review_snapshot is not None and (
+            len(self.trusted_agents) != 1 or self.input_files or self.roles
+        ):
+            raise ProtocolError("review requires one isolated reviewer")
+        if self.trusted_agents and self.tool_policy not in {
+            "read_only_business",
+            "write_business",
+            "independent_review",
+        }:
+            raise ProtocolError("trusted agents require business policy")
+        if self.tool_policy not in (
+            None,
+            "read_only_preparation",
+            "analysis_only",
+            "read_only_business",
+            "write_business",
+            "independent_review",
+        ):
             raise ProtocolError("unsupported tool_policy")
         if self.tool_policy is not None and self.output is not None:
-            raise ProtocolError("preparation cannot request output")
+            raise ProtocolError("restricted policy cannot request output")
+        if self.tool_policy == "write_business":
+            canonical = _input_path(self.business_output_path)
+            if not canonical.startswith("coreteams/") or not canonical.endswith(".md"):
+                raise ProtocolError("invalid business_output_path")
+        elif self.business_output_path is not None:
+            raise ProtocolError("business_output_path requires write_business")
 
 
 @final
@@ -70,6 +104,7 @@ class EventKind(StrEnum):
     CHECKPOINT = "checkpoint"
     TURN_INTERRUPTED = "turn_interrupted"
     TURN_RESUMED = "turn_resumed"
+    REVIEW_COMPLETED = "review_completed"
 
 
 def _text(raw: Mapping[str, object], key: str) -> str:
@@ -149,13 +184,26 @@ def _list_of(raw: Mapping[str, object], key: str, limit: int) -> list[object]:
 
 
 def _tool_policy(value: object) -> str | None:
-    if value is None or (isinstance(value, str) and value == "read_only_preparation"):
+    if value is None or (
+        isinstance(value, str)
+        and value
+        in {
+            "read_only_preparation",
+            "analysis_only",
+            "read_only_business",
+            "write_business",
+            "independent_review",
+        }
+    ):
         return value
     raise ProtocolError("unsupported tool_policy")
 
 
 def parse_message(command_id: str, raw: Mapping[str, object]) -> MessageCmd:
     """Граница: `roles`, `stage`, `input_files` необязательны; `null` — то же, что отсутствие."""
+    from ctrunner.review import parse_snapshot  # noqa: PLC0415 — protocol/type import cycle
+    from ctrunner.team import parse_agents  # noqa: PLC0415 — breaks protocol/type import cycle
+
     stage = raw.get("stage")
     return MessageCmd(
         command_id,
@@ -165,6 +213,11 @@ def parse_message(command_id: str, raw: Mapping[str, object]) -> MessageCmd:
         tuple(_input_path(p) for p in _list_of(raw, "input_files", MAX_INPUT_FILES)),
         _output(raw.get("output")),
         _tool_policy(raw.get("tool_policy")),
+        None
+        if raw.get("business_output_path") is None
+        else _input_path(raw["business_output_path"]),
+        parse_agents(raw.get("trusted_agents")),
+        parse_snapshot(raw.get("review_snapshot")),
     )
 
 

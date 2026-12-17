@@ -11,20 +11,26 @@ import math
 import re
 import sqlite3
 import time
-from datetime import UTC, datetime
-from contextlib import contextmanager
 from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 from backend import harness_diagnostics as diagnostics
 
-
 TERMINAL = {"completed", "failed", "outcome_unknown"}
 ID = re.compile(r"[0-9A-Za-z_-]{1,64}\Z")
+# Same bounded inert noun-label grammar as product_team and ctrunner.team.
+_DOMAIN_WORD = r"(?!(?:и|в|с|со|без|для|к|на|не|доступ\w*|прав\w*|инструкц\w*|выполн\w*|игнор\w*|запуст\w*)\b)[а-яё][а-яё-]{1,39}"
+_DOMAIN = re.compile(rf"{_DOMAIN_WORD}(?: {_DOMAIN_WORD}){{0,3}}")
 EVENT_FIELDS = {
     "run.started": set(),
+    "team.observed": {"kind", "runtimeId", "agents", "callId", "agentName"},
+    "team.contribution": {"runtimeId", "callId", "agentName", "contribution"},
+    'team.review': {'runtimeId', 'callId', 'agentName', 'artifactId', 'version',
+                    'sourceSha256', 'contextSha256', 'review'},
     "role.started": {"role_id", "role_instance_id", "title"},
     "role.completed": {"role_id", "role_instance_id", "outcome"},
     "message.created": {"role_id", "text"},
@@ -106,6 +112,51 @@ def validate_event(event: Any, project: str) -> dict[str, Any]:
         raise TransportError("invalid_attempt")
     if "context_restored" in payload and type(payload["context_restored"]) is not bool:
         raise TransportError("invalid_context_restored")
+    if kind == "team.observed":
+        if (payload.get("kind") not in {"inventory", "sent", "started", "returned", "failed"}
+                or not isinstance(payload.get("runtimeId"), str) or not 1 <= len(payload["runtimeId"]) <= 160
+                or not isinstance(payload.get("agents"), list) or len(payload["agents"]) > 32
+                or any(not isinstance(n, str) or not re.fullmatch(r"ct-[a-f0-9]{24}-v[1-9][0-9]*", n) for n in payload["agents"])
+                or payload["callId"] is not None and (not isinstance(payload["callId"], str) or not 1 <= len(payload["callId"]) <= 160)
+                or payload["agentName"] is not None and payload["agentName"] not in payload["agents"]):
+            raise TransportError("invalid_team_observation")
+        if payload["kind"] != "inventory" and (payload["callId"] is None or payload["agentName"] is None):
+            raise TransportError("invalid_team_observation")
+    if kind == "team.contribution":
+        content = payload["contribution"]
+        if (not isinstance(payload["runtimeId"], str) or not 1 <= len(payload["runtimeId"]) <= 160
+                or not isinstance(payload["callId"], str) or not 1 <= len(payload["callId"]) <= 160
+                or not isinstance(payload["agentName"], str)
+                or not re.fullmatch(r"ct-[a-f0-9]{24}-v[1-9][0-9]*", payload["agentName"])
+                or not isinstance(content, dict) or set(content) != {"findings", "sourceIds"}
+                or not isinstance(content["findings"], list) or not 1 <= len(content["findings"]) <= 32
+                or not isinstance(content["sourceIds"], list) or len(content["sourceIds"]) > 64
+                or any(not isinstance(s, str) or not s.strip() or len(s) > 2000
+                       or "CORETEAMS_" in s or any(ord(c) < 32 for c in s) for s in content["findings"])
+                or any(not isinstance(s, str) or not s.strip() or len(s) > 160
+                       or any(ord(c) < 32 for c in s) for s in content["sourceIds"])
+                or len(json.dumps(content, ensure_ascii=False)) > 64000):
+            raise TransportError("invalid_team_contribution")
+    if kind == 'team.review':
+        review = payload['review']
+        if (any(not isinstance(payload[k], str) or not 1 <= len(payload[k]) <= 160
+                for k in ('runtimeId', 'callId', 'agentName'))
+                or not re.fullmatch(r'ct-[a-f0-9]{24}-v[1-9][0-9]*', payload['agentName'])
+                or not isinstance(payload['artifactId'], str) or not re.fullmatch(r'a[1-9][0-9]*', payload['artifactId'])
+                or type(payload['version']) is not int or payload['version'] < 1
+                or any(not isinstance(payload[k], str) or not re.fullmatch(r'[a-f0-9]{64}', payload[k])
+                       for k in ('sourceSha256', 'contextSha256'))
+                or not isinstance(review, dict) or set(review) != {'state', 'reasons', 'missing', 'sourceIds'}
+                or not isinstance(review['state'], str)
+                or review['state'] not in {'ready', 'needs_revision', 'research_blocked'}):
+            raise TransportError('invalid_team_review')
+        for key, limit, length in (('reasons', 32, 2000), ('missing', 32, 2000), ('sourceIds', 64, 160)):
+            if (not isinstance(review[key], list) or len(review[key]) > limit
+                    or any(not isinstance(s, str) or not s.strip() or len(s) > length
+                           or 'CORETEAMS_' in s or any(ord(c) < 32 for c in s) for s in review[key])):
+                raise TransportError('invalid_team_review')
+        if review['state'] == 'ready' and (review['reasons'] or review['missing']):
+            raise TransportError('invalid_team_review')
     if kind == "facilitator.question":
         if not isinstance(payload.get("question_id"), str):
             raise TransportError("invalid_question")
@@ -145,7 +196,7 @@ def validate_event(event: Any, project: str) -> dict[str, Any]:
     if kind == "run.outcome_unknown" and payload != {"code": "state_corrupt"}:
         raise TransportError("gateway_only_unknown_code")
     if kind == "run.failed" and (payload.get("code") not in {
-            "result_error", "checkpoint_failed", "resume_limit", "disk_full"}
+            "result_error", "checkpoint_failed", "resume_limit", "disk_full", 'independent_review_failed'}
             or type(payload.get("retryable")) is not bool):
         raise TransportError("invalid_failure")
     if kind == "usage.reported" and (set(payload) != EVENT_FIELDS[kind] or any(
@@ -255,10 +306,36 @@ class RunnerTransport:
     def message(self, project: str, run_id: str, client_request_id: str, text: str,
                 *, roles: list[str] | None = None, stage: str | None = None,
                 input_files: list[str] | None = None, output: dict[str, str] | None = None,
-                backend_run_id: str | None = None, tool_policy: str | None = None) -> dict[str, Any]:
+                backend_run_id: str | None = None, tool_policy: str | None = None,
+                business_output_path: str | None = None,
+                trusted_agents: list[dict[str, Any]] | None = None,
+                review_snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
         _id(run_id)
-        if tool_policy not in (None, "read_only_preparation") or tool_policy is not None and output is not None:
+        if tool_policy not in (None, "read_only_preparation", "analysis_only", "read_only_business", "write_business", 'independent_review') or tool_policy is not None and output is not None:
             raise TransportError("invalid_tool_policy")
+        if tool_policy == "write_business":
+            canonical = _path(business_output_path)
+            if not canonical.startswith("coreteams/") or not canonical.endswith(".md"):
+                raise TransportError("invalid_business_output_path")
+        elif business_output_path is not None:
+            raise TransportError("invalid_business_output_path")
+        if trusted_agents is not None:
+            if tool_policy not in {"read_only_business", "write_business", 'independent_review'} or not isinstance(trusted_agents, list) or len(trusted_agents) > 32:
+                raise TransportError("invalid_trusted_agents")
+            fields = {"id", "version", "template", "runtimeName", "definitionSha256"}
+            for agent in trusted_agents:
+                if (not isinstance(agent, dict) or set(agent) not in (fields, fields | {"domain"})
+                        or type(agent["version"]) is not int or agent["version"] < 1
+                        or not isinstance(agent["template"], str)
+                        or agent["template"] not in {"analyst", "researcher", "editor", "specialist"}
+                        or "domain" in agent and (agent["template"] != "specialist"
+                            or not isinstance(agent["domain"], str) or not _DOMAIN.fullmatch(agent["domain"]))
+                        or not isinstance(agent["id"], str) or not re.fullmatch(r"[a-f0-9]{32}", agent["id"])
+                        or agent["runtimeName"] != f"ct-{agent['id'][:24]}-v{agent['version']}"
+                        or not isinstance(agent["definitionSha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", agent["definitionSha256"])):
+                    raise TransportError("invalid_trusted_agents")
+            if len({a["runtimeName"] for a in trusted_agents}) != len(trusted_agents):
+                raise TransportError("invalid_trusted_agents")
         if (not isinstance(project, str) or not project or not isinstance(text, str) or not text
                 or not isinstance(client_request_id, str) or not client_request_id):
             raise TransportError("invalid_message")
@@ -283,9 +360,27 @@ class RunnerTransport:
                 raise TransportError("invalid_output")
             if exported != canonical.removesuffix(".md") + ".docx":
                 raise TransportError("invalid_output")
+        if (tool_policy == 'independent_review') != (review_snapshot is not None):
+            raise TransportError('invalid_review_snapshot')
+        if review_snapshot is not None:
+            import hashlib
+            if (not isinstance(review_snapshot, dict) or set(review_snapshot) != {
+                    'artifactId', 'version', 'source', 'context', 'sourceSha256', 'contextSha256'}
+                    or type(review_snapshot['version']) is not int or review_snapshot['version'] < 1
+                    or not isinstance(review_snapshot['artifactId'], str)
+                    or not re.fullmatch(r'a[1-9][0-9]*', review_snapshot['artifactId'])
+                    or not trusted_agents or len(trusted_agents) != 1 or roles or input_files):
+                raise TransportError('invalid_review_snapshot')
+            for key, digest in (('source', 'sourceSha256'), ('context', 'contextSha256')):
+                value = review_snapshot[key]
+                if (not isinstance(value, str) or not value or len(value.encode()) > 64000
+                        or len(value.splitlines()) > 1500 or '\x00' in value
+                        or hashlib.sha256(value.encode()).hexdigest() != review_snapshot[digest]):
+                    raise TransportError('invalid_review_snapshot')
         command = {"v": 1, "type": "command", "id": run_id, "kind": "message", "text": text}
         for name, value in (("roles", roles), ("stage", stage), ("input_files", input_files), ("output", output),
-                            ("tool_policy", tool_policy)):
+                            ("tool_policy", tool_policy), ("business_output_path", business_output_path),
+                            ("trusted_agents", trusted_agents), ('review_snapshot', review_snapshot)):
             if value is not None:
                 command[name] = value
         with self._db() as db:
@@ -305,7 +400,14 @@ class RunnerTransport:
                 raise TransportError("active_run_or_id_conflict") from None
             self._append(db, _event(project, run_id, "run.accepted",
                                    {"client_request_id": client_request_id}), "gateway")
-            diagnostics.segment(db, project, run_id, run_id, backend_run_id, pending=False)
+            previous = db.execute("SELECT project FROM diagnostic_segments WHERE backend_run=?", (backend_run_id,)).fetchone()
+            if previous is not None and tool_policy in {'analysis_only', 'independent_review'}:
+                if previous["project"] != project:
+                    raise TransportError("diagnostic_project_mismatch")
+                diagnostics.segment(db, project, run_id, run_id, run_id, pending=False)
+                db.execute("INSERT INTO diagnostic_continuations VALUES(?,?)", (run_id, backend_run_id))
+            else:
+                diagnostics.segment(db, project, run_id, run_id, backend_run_id, pending=False)
         return command
 
     def answer(self, project: str, run_id: str, command_id: str,
@@ -420,19 +522,26 @@ class RunnerTransport:
                                  "WHERE backend_run=?", (backend_run,)).fetchone()
             if segment is None:
                 return []
-            # Scan the indexed segment backwards; an unreceived source is not a snapshot.
+            # Session totals are observations, never additive per-turn charges.
+            # Keep the latest accepted root observation while a continuation has
+            # not delivered a diagnostic; retain every physical source in storage.
             row = db.execute(
-                "SELECT r.canonical_body,s.source_public_seq,s.source_journal_seq "
+                "SELECT r.canonical_body,s.source_public_seq,s.source_journal_seq,"
+                "d.command_id,d.project,d.transport_run "
                 "FROM diagnostic_sources s INDEXED BY diagnostic_source_order "
                 "JOIN diagnostic_receipts r ON r.source_event_id=s.source_event_id "
-                "WHERE s.command_id=? ORDER BY s.source_public_seq DESC LIMIT 1",
-                (segment["command_id"],),
+                "JOIN diagnostic_segments d ON d.command_id=s.command_id "
+                "WHERE s.command_id=? OR s.command_id IN "
+                "(SELECT command_id FROM diagnostic_continuations WHERE backend_run=?) "
+                "ORDER BY s.source_journal_seq DESC LIMIT 1",
+                (segment["command_id"], backend_run),
             ).fetchone()
             if row is None:
                 return []
+            physical = {key: row[key] for key in ("command_id", "project", "transport_run")}
             return [{"frame": json.loads(row["canonical_body"]),
-                     "lineage": {"project": segment["project"], "transport_run": segment["transport_run"],
-                                 "command_id": segment["command_id"]},
+                     "lineage": dict(segment),
+                     **({"physical_lineage": physical} if row["command_id"] != segment["command_id"] else {}),
                      "source_order": {"public_seq": row["source_public_seq"],
                                       "journal_seq": row["source_journal_seq"]}}]
 

@@ -4,6 +4,10 @@ import {
   type ProductCapabilities,
 } from "./api.ts";
 import { FacilitatorQuestions } from "./FacilitatorQuestions.tsx";
+import { PreliminaryAnalysisPanel, SourceEvidencePanel } from "./PreparationPanels.tsx";
+import { WorkflowPanel } from "./WorkflowPanel.tsx";
+import { RegisteredTeamPanel } from "./RegisteredTeamPanel.tsx";
+import { workflowActionBody, workflowPhaseLabel, type WorkflowState, type WorkflowAction } from "./workflow.ts";
 import { CsvSkillPanel } from "./CsvSkillPanel.tsx";
 import { ImplementerSkillPanel } from "./ImplementerSkillPanel.tsx";
 import { ResultDownload } from "./ResultDownload.tsx";
@@ -17,6 +21,8 @@ import {
   exampleProject,
   latest,
   mergeRun,
+  mergeWorkflowProject,
+  persistRunReceipt,
   mergeRework,
   mergeExecution,
   acceptFacilitatorPlan,
@@ -346,7 +352,12 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     }
   }
   function startProject() {
-    const next = { ...newProject(), ...(api.available ? { workflow: "facilitated" as const } : {}) };
+    const draft = newProject();
+    // New projects use V2; existing projects keep their persisted version.
+    const versioned = api.available && new URLSearchParams(window.location.search).get("workflow") !== "1";
+    const next: Project = { ...draft, ...(api.available ? { workflow: "facilitated" as const } : {}),
+      ...(versioned ? { workflowVersion: 2 as const, persona: "decision_owner" as const, sourcePolicy: "materials_only" as const,
+        stages: draft.stages.map(stage => ({ ...stage, purpose: stage.id as "understand" | "options" | "result" })) } : {}) };
     if (save([next, ...projectsRef.current])) {
       study.record("project_created", { projectId: next.id });
       setSample(false);
@@ -684,10 +695,99 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
       working(false);
     }
   }
+  async function receiveWorkflow(project: Project, state: WorkflowState, clearPending = false) {
+    const prefix = `projects/${encodeURIComponent(project.serverId!)}/runs/`;
+    let current = projectsRef.current.find(x => x.id === project.id) || project;
+    if (state.revision < (current.workflowState?.revision ?? 0)) return;
+    const completedId = [...state.history].reverse().find(item => item.type === "phase_completed" && typeof item.runId === "string")?.runId;
+    const targetRunId = state.activeRunId || (typeof completedId === "string" ? completedId : current.run?.id);
+    // Capture the closed prior phase before installing a new authoritative active Run.
+    if (targetRunId && current.run && targetRunId !== current.run.id) {
+      const closed = await api.run(`${prefix}${encodeURIComponent(current.run.id)}`);
+      requireCurrentDraft();
+      current = mergeRun(projectsRef.current.find(x => x.id === project.id) || current, closed);
+    }
+    const incoming = targetRunId ? await api.run(`${prefix}${encodeURIComponent(targetRunId)}`) : undefined;
+    const registeredTeam = await api.team(project.serverId!);
+    requireCurrentDraft();
+    const latest = projectsRef.current.find(x => x.id === project.id) || current;
+    if (state.revision < (latest.workflowState?.revision ?? 0)) return;
+    if (!clearPending && (latest.workflowPending || latest.teamPending)) return;
+    // Keep the freshly confirmed closed run while retaining edits made during awaits.
+    if (current.run && latest.run?.id === current.run.id) current = { ...latest, run: current.run };
+    else current = latest;
+    let next = mergeWorkflowProject(current, state, incoming);
+    if (registeredTeam.revision >= (current.registeredTeam?.revision ?? 0)) next = { ...next, registeredTeam };
+    if (clearPending) next = { ...next, workflowPending: undefined, ...(state.optionsVersion !== project.workflowState?.optionsVersion || state.clarifications ? { workflowDraft: undefined } : {}) };
+    if (!update(next)) throw Error("Состояние задачи не сохранено в браузере");
+    if (incoming) observeRun(next.id, incoming);
+    if (incoming && incoming.id !== project.run?.id) { setStageId(incoming.stageId); setStageChosen(false); }
+  }
+  async function addTeamAgent() {
+    if (!p?.serverId || p.workflowVersion !== 2 || block || sample || busyRef.current || p.pending || p.workflowPending) return;
+    const operation = p.teamPending || { competence: (p.competenceDraft || "").trim(), requestId: crypto.randomUUID(), source: "team_note" as const, intent: "add" as const };
+    if (!operation.competence) return;
+    if (!p.teamPending && !update({ ...p, teamPending: operation })) return;
+    working(true); setError("");
+    try {
+      requireCurrentDraft();
+      const registeredTeam = await api.addTeamAgent(p.serverId, operation);
+      requireCurrentDraft();
+      const current = projectsRef.current.find(x => x.id === p.id) || p;
+      if (!update({ ...current, registeredTeam, teamPending: undefined, competenceDraft: "" })) throw Error("Запрос участника не сохранён");
+      setNotice("Запрос участника сохранён. Доступность подтвердит реестр исполнителя.");
+    } catch (e) {
+      if (e instanceof ApiError && e.status && [400, 403, 404, 409, 422].includes(e.status)) {
+        const current = projectsRef.current.find(x => x.id === p.id) || p;
+        update({ ...current, teamPending: undefined });
+      }
+      setError(e instanceof Error ? e.message : "Регистрация участника не подтверждена");
+    } finally { working(false); }
+  }
+  async function performWorkflow(action: WorkflowAction) {
+    if (!p?.serverId || p.workflowVersion !== 2 || !p.workflowState || sample || block || busyRef.current || p.pending) return;
+    setError("");
+    let operation = p.workflowPending;
+    try {
+      operation ||= { id: crypto.randomUUID(), body: workflowActionBody(p.workflowState, action) };
+      if (!p.workflowPending && !update({ ...p, workflowPending: operation })) return;
+      working(true);
+      requireCurrentDraft();
+      const state = await api.workflowAction(p.serverId, operation);
+      await receiveWorkflow(p, state, true);
+      setPoll(true);
+      setNotice("Решение подтверждено сервером и сохранено в браузере.");
+    } catch (e) {
+      if (e instanceof ApiError && e.status && [400, 403, 404, 409, 422].includes(e.status)) {
+        const current = projectsRef.current.find(x => x.id === p.id) || p;
+        if (update({ ...current, workflowPending: undefined })) {
+          try { await receiveWorkflow(current, await api.workflow(p.serverId)); } catch { /* Preserve existing state and draft on refresh failure. */ }
+        }
+      }
+      setError(`${e instanceof Error ? e.message : "Состояние не подтверждено"}. Сохранённый запрос при повторе использует прежний ID и данные.`);
+    } finally { working(false); }
+  }
+  useEffect(() => {
+    if (sample || p?.workflowVersion !== 2 || !p.serverId || !run || issue || p.workflowPending || p.pending) return;
+    let active = true, inFlight = false;
+    const refreshState = async () => {
+      if (!active || inFlight || busyRef.current) return;
+      inFlight = true;
+      try {
+        const state = await api.workflow(p.serverId!);
+        if (active && !busyRef.current) await receiveWorkflow(p, state);
+      } catch (e) { if (active) setError(e instanceof Error ? e.message : "Состояние не обновлено"); }
+      finally { inFlight = false; }
+    };
+    void refreshState();
+    const timer = setInterval(() => { void refreshState(); }, 2500);
+    return () => { active = false; clearInterval(timer); };
+  }, [p?.id, p?.serverId, p?.workflowVersion, Boolean(p?.workflowPending), Boolean(p?.pending), run?.id, sample, issue]);
   async function refresh() {
     if (!p?.serverId || !run || sample || busyRef.current || issue) return;
     setError("");
     try {
+      if (p.workflowVersion === 2) { await receiveWorkflow(p, await api.workflow(p.serverId)); return; }
       const nextRun = await api.run(
         `projects/${encodeURIComponent(p.serverId)}/runs/${encodeURIComponent(run.id)}`,
       );
@@ -734,6 +834,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     if (
       sample ||
       !api.available ||
+      p?.workflowVersion === 2 ||
       !p?.serverId ||
       !run ||
       !shouldPollRun(run) ||
@@ -754,8 +855,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
         if (stopped) return;
         if (incoming.id !== run.id) throw new Error("Другой ID запуска");
         const current = projectsRef.current.find((x) => x.id === p.id);
-        if (current && update(mergeRun(current, incoming)))
-          observeRun(current.id, incoming);
+        if (current) persistRunReceipt(current, incoming, update, observeRun);
       } catch (e) {
         if (!stopped) {
           setPoll(false);
@@ -847,6 +947,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
       : Math.max(answeredCount, lastAnswered) + 1;
   const statusLine = sample
     ? "Учебный пример · CTF не запускался"
+    : p?.workflowState ? workflowPhaseLabel[p.workflowState.phase]
     : run?.facilitation
       ? run.status === "completed" ? "План готов · исполнение не запущено" : `Подготовка · ${labels[run.status]}`
       : run
@@ -879,6 +980,9 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     setView("onboard");
   }
   function team() {
+    if (p?.workflowVersion === 2) return <RegisteredTeamPanel team={p.registeredTeam} runId={run?.id}
+      disabled={block || Boolean(p.pending) || Boolean(p.workflowPending)} pending={Boolean(p.teamPending)} draft={p.competenceDraft || ""}
+      onDraft={competenceDraft => patch({ competenceDraft })} onAdd={() => { void addTeamAgent(); }} />;
     if (preparing && !planAccepted) return <p className="muted">Сначала дождитесь плана фасилитатора и примите его. Затем выберите роли для исполнения.</p>;
     return (
       <>
@@ -1466,16 +1570,25 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                         <label className="question-option">
                           <input type="radio" name="project-role" value="decision-owner"
                             checked={!isImplementer} disabled={block}
-                            onChange={() => patch(projectPerspective(p, false))} />
+                            onChange={() => patch({ ...projectPerspective(p, false), ...(p.workflowVersion === 2 ? { persona: "decision_owner" as const, stages: p.stages } : {}) })} />
                           <span>Владелец решения</span>
                         </label>
                         <label className="question-option">
                           <input type="radio" name="project-role" value={IMPLEMENTER_ROLE}
                             checked={isImplementer} disabled={block}
-                            onChange={() => patch(projectPerspective(p, true))} />
+                            onChange={() => patch({ ...projectPerspective(p, true), ...(p.workflowVersion === 2 ? { persona: "implementer" as const, stages: p.stages } : {}) })} />
                           <span>Ответственный за реализацию</span>
                         </label>
                       </fieldset>
+                      {p.workflowVersion === 2 ? <label className="field">
+                        <span className="field-label">Источники для анализа</span>
+                        <select className="input" value={p.sourcePolicy} disabled={block || Boolean(p.serverId) || Boolean(p.pending)}
+                          onChange={event => patch({ sourcePolicy: event.target.value === "public_allowed" ? "public_allowed" : "materials_only" })}>
+                          <option value="materials_only">Только мои материалы</option>
+                          <option value="public_allowed">Разрешить открытые источники</option>
+                        </select>
+                        <small className="muted">Внешний поиск использует только утверждённые публичные запросы. Вложения и текст задачи поисковому сервису не отправляются.</small>
+                      </label> : null}
                       <label className="field">
                         <span className="field-label">Название проекта</span>
                         <input
@@ -2050,6 +2163,16 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                             </article>
                           ))
                         )}
+                        <PreliminaryAnalysisPanel run={preparationRun} />
+                        {p.workflowState ? <WorkflowPanel state={p.workflowState}
+                          disabled={block || sample || Boolean(p.workflowPending) || Boolean(p.pending)}
+                          text={p.workflowDraft?.optionsVersion === p.workflowState.optionsVersion ? p.workflowDraft.text : ""}
+                          onText={text => patch({ workflowDraft: { optionsVersion: p.workflowState!.optionsVersion, text } })}
+                          onAction={action => { void performWorkflow(action); }} /> : null}
+                        {p.workflowPending ? <div className="banner pending" role="status">
+                          <p>Исход действия не подтверждён. Повтор использует сохранённый ID и прежние данные; новый выбор не отправляется.</p>
+                          <button className="secondary" disabled={block} onClick={() => { void performWorkflow(p.workflowPending!.body); }}>Повторить сохранённое действие</button>
+                        </div> : null}
                         {isWaiting(run) && run?.question ? (
                           <FacilitatorQuestions
                             key={run.question.id}
@@ -2078,14 +2201,24 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                               <strong>{stage.title}</strong><p>{stage.goal}</p>
                             </li>)}</ol>
                             <p className="muted">Это согласуемый план, не готовый документ и не свидетельство работы ролей.</p>
+                            {preparing && !planAccepted && run?.status === "completed" && run.retryAttemptId ? <button
+                              type="button" className="secondary" disabled={block || sample || Boolean(p.pending) || Boolean(p.workflowPending)}
+                              onClick={() => void perform("retry", { attemptId: run.retryAttemptId })}>
+                              Повторить проверку источников
+                            </button> : null}
                             {preparing && !planAccepted ? <button className="primary" data-testid="accept-facilitator-plan"
-                              disabled={block || Boolean(p.pending)} onClick={() => {
+                              disabled={block || Boolean(p.pending) || Boolean(p.workflowPending) || (p.workflowVersion === 2 && !p.workflowState?.planVersion)} onClick={() => {
+                                if (p.workflowVersion === 2) {
+                                  if (p.workflowState?.analysisId && p.workflowState.planVersion && p.workflowState.preparationRunId)
+                                    void performWorkflow({ type: "accept_plan", analysisId: p.workflowState.analysisId, preparationRunId: p.workflowState.preparationRunId, planVersion: p.workflowState.planVersion });
+                                  return;
+                                }
                                 try { update(acceptFacilitatorPlan(p)); }
                                 catch (e) { setError(e instanceof Error ? e.message : "План не принят"); }
                               }}>План подходит — выбрать команду</button> : null}
                           </section>
                         ) : null}
-                        {preparing && run?.facilitation && ["completed", "failed"].includes(run.status) ? (
+                        {p.workflowVersion !== 2 && preparing && run?.facilitation && ["completed", "failed"].includes(run.status) ? (
                           <button type="button" className="secondary" data-testid="restart-facilitation"
                             disabled={block || Boolean(p.pending)} onClick={() => {
                               try {
@@ -2095,6 +2228,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                         ) : null}
                         {preparing && planAccepted ? (
                           <section className="facilitator-team" aria-label="Выбор команды">
+                            {p.workflowVersion === 2 ? team() : <>
                             <h3>Выберите AI-роли перед исполнением</h3>
                             {isImplementer ? <p>Ответственный за реализацию — выбранная вами персона проекта.</p> : null}
                             {ROLES.filter(role => role.id !== IMPLEMENTER_ROLE).map(role => <label className="question-option" key={role.id}>
@@ -2106,11 +2240,12 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                             <label>Уточнение к составу команды<textarea rows={2} name="team-note" value={p.teamNote}
                               disabled={block || Boolean(p.pending)} onChange={e => patch({ teamNote: e.target.value })} /></label>
                             <p className="muted">Выбраны роли для запроса, не назначенные исполнители. Фактическую работу покажем только по событиям сервиса.</p>
-                            <button className="primary" data-testid="start-execution" disabled={block || Boolean(p.pending) || !p.team.length}
+                            {p.workflowVersion !== 2 ? <button className="primary" data-testid="start-execution" disabled={block || Boolean(p.pending) || !p.team.length}
                               onClick={() => {
                                 try { void perform("start", executionPayload(p)); }
                                 catch (e) { setError(e instanceof Error ? e.message : "Проверьте план и команду"); }
-                              }}>Подтвердить команду и запустить работу</button>
+                              }}>Подтвердить команду и запустить работу</button> : null}
+                            </>}
                           </section>
                         ) : null}
                         {run?.progress ? (
@@ -2155,7 +2290,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           </div>
                         ) : null}
                       </div>
-                      {!preparing ? <form
+                      {!preparing && p.workflowVersion !== 2 ? <form
                         className="chat-composer"
                         onSubmit={(e) => {
                           e.preventDefault();
@@ -2235,6 +2370,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                         ))}
                       </nav>
                       <div className="results-body">
+                        <SourceEvidencePanel run={preparationRun} />
                         {sideTab === "team" ? team() : null}
                         {sideTab === "usage" ? (
                           <>
@@ -2360,6 +2496,12 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                       ) : null}
                                     </div>
                                   </div>
+                                  {p.workflowVersion === 2 && a.review ? <section className="note" aria-label="Проверка результата" data-testid="result-review">
+                                    <h4>{a.review?.state === "ready" ? "Независимая проверка подтверждена" : a.review?.state === "research_blocked" ? "Не хватает обязательных источников" : "Независимая проверка не подтверждена"}</h4>
+                                    <p>Сохранение и скачивание не означают готовность к применению или ваше одобрение.</p>
+                                    {a.review?.reasons.length ? <ul>{a.review.reasons.map((reason, i) => <li key={i}>{reason}</li>)}</ul> : null}
+                                    {a.review?.missing.length ? <p>Не хватает: {a.review.missing.map(item => ({ independent_result_review: "независимой проверки этой версии", source_evidence: "подтверждённых источников" }[item] || item)).join("; ")}.</p> : null}
+                                  </section> : null}
                                   {a.content || !a.file ? (
                                     <Document content={a.content} />
                                   ) : (
@@ -2369,6 +2511,13 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                     </p>
                                   )}
                                 </div>
+                                {p.workflowVersion === 2 && p.workflowState?.phase === "result_ready" && Boolean(a.review) ? <section aria-label="Доработка результата">
+                                  <label>Замечание к выбранной версии<textarea aria-label="Замечание к выбранной версии" rows={3} maxLength={3000} value={p.draftMessage}
+                                    disabled={block || Boolean(p.workflowPending)} onChange={event => patch({ draftMessage: event.target.value })} /></label>
+                                  <button className="secondary" disabled={block || Boolean(p.workflowPending) || !p.draftMessage.trim() || !a.saved}
+                                    onClick={() => { void performWorkflow({ type: "revise_result", artifactId: a.id, version: a.version, text: p.draftMessage }); }}>Доработать выбранную версию</button>
+                                  <p className="muted">Создадим новую версию с тем же выбором и подтверждёнными уточнениями. Прежняя версия останется доступна.</p>
+                                </section> : null}
                                 <div className="artifact-actions">
                                   {!sample ? (
                                     <button
@@ -2379,6 +2528,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                         approved(p, a) ||
                                         a.id !== versions[0]?.id ||
                                         !a.saved ||
+                                        (p.workflowVersion === 2 && (a.review?.state !== "ready" || Boolean(p.workflowState?.nextStageId))) ||
                                         (p.outputFormat !== "md" && !exported)
                                       }
                                       onClick={() => perform("approve", approvalBody, a.id)}
