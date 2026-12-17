@@ -487,11 +487,19 @@ class Chain:
         }
         if self.facilitated_execution:
             attempt_order = {run.id: index for index, (_, run) in enumerate(self.links)}
-            snapshot["roleEvents"] = [{
-                "id": f"{event.run_id}:{event.seq}", "roleId": event.payload["role"],
-                "type": "role.started" if event.payload["state"] == "working" else "role.finished",
-                "at": iso(event.created_at),
-            } for event in sorted(self.role_events, key=lambda event: (attempt_order[event.run_id], event.seq))]
+            role_events: list[dict[str, Any]] = []
+            for event in sorted(self.role_events, key=lambda event: (attempt_order[event.run_id], event.seq)):
+                projected = project_public_event_data({**event.payload, "type": event.type})
+                if projected["type"] != "agent.progress":
+                    continue
+                event_type = "role.started" if projected["state"] == "working" else "role.finished"
+                if projected.get("outcome") in ("completed", "failed"):
+                    event_type = f"role.{projected['outcome']}"
+                role_events.append({
+                    "id": f"{event.run_id}:{event.seq}", "roleId": projected["role"],
+                    "type": event_type, "at": iso(event.created_at),
+                })
+            snapshot["roleEvents"] = role_events
         if self.facilitation:
             snapshot["facilitation"] = True
             if self.facilitator_plan is not None:
@@ -582,7 +590,7 @@ async def load_workspace(session: AsyncSession, project: Project) -> Workspace:
             if event.type == "question.asked":
                 chain.questions[event.run_id] = event
             elif event.type == "agent.progress":
-                if chain.facilitated_execution and event.payload.get("state") in {"working", "finished"}:
+                if chain.facilitated_execution:
                     chain.role_events.append(event)
             else:
                 chain.messages.setdefault(event.run_id, []).append(event)

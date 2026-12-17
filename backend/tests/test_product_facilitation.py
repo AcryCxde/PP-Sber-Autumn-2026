@@ -746,16 +746,47 @@ def test_gate_rejects_foreign_stale_preparation_materials_and_frozen_user(tmp_pa
         assert len(calls) == 3
 
 
-def test_facilitated_execution_role_events_project_only_observed_runner_progress(tmp_path):
+def stored_progress(client, app, run_id):
+    async def read():
+        async with app.state.database.session() as db:
+            events = await db.scalars(select(Event).join(Run).join(ProjectRun).where(
+                ProjectRun.product_run_id == run_id, Event.type == "agent.progress",
+            ).order_by(Event.seq))
+            return [{"type": event.type, **event.payload} for event in events]
+    return client.portal.call(read)
+
+
+def role_call(tool_id, role="dev", name="Agent"):
+    return json.dumps({"type": "assistant", "message": {"content": [{
+        "type": "tool_use", "id": tool_id, "name": name,
+        "input": {"subagent_type": role, "prompt": "private prompt"},
+    }]}})
+
+
+def role_result(tool_id, *, error=False, confirmed=True):
+    block = {"type": "tool_result", "tool_use_id": tool_id, "content": "private result"}
+    if confirmed:
+        block["is_error"] = error
+    else:
+        block["tool_use_result"] = "malformed private metadata"
+    return json.dumps({"type": "user", "message": {"content": [block]}})
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed"])
+def test_facilitated_execution_role_events_project_only_observed_runner_progress(tmp_path, outcome):
     docker = FakeDocker()
     count = 0
     def script(command, container):
         nonlocal count
         count += 1
+        progress = [
+            ("role.started", {"role_id": "cto", "role_instance_id": "a1", "title": "private prompt"}),
+            ("role.completed", {"role_id": "cto", "role_instance_id": "a1", "outcome": outcome}),
+        ]
         if count == 1:
-            return [("run.started", {}), ("message.created", {"role_id": None, "text": plan_frame()}), ("run.completed", {})]
-        return [("run.started", {}), ("role.started", {"role_id": "cto", "role_instance_id": "a1", "title": "Анализ"}),
-                ("role.completed", {"role_id": "cto", "role_instance_id": "a1", "outcome": "failed"}), ("run.completed", {})]
+            return [("run.started", {}), *progress,
+                    ("message.created", {"role_id": None, "text": plan_frame()}), ("run.completed", {})]
+        return [("run.started", {}), *progress, ("run.completed", {})]
     app = make_runner_app(tmp_path, docker)
     with TestClient(app) as client:
         sign_in(client)
@@ -765,13 +796,216 @@ def test_facilitated_execution_role_events_project_only_observed_runner_progress
             pid, body, rid = begin(client)
             prepared = wait_run(client, pid, rid)
             assert "roleEvents" not in prepared
+            assert stored_progress(client, app, rid) == []
             result = post(client, f"projects/{pid}/runs", {**body, "stageId": "understand", "facilitationRunId": rid})
             assert result.status_code == 201, result.text
             done = wait_run(client, pid, result.json()["id"])
             assert [(event["roleId"], event["type"]) for event in done["roleEvents"]] == [
-                ("cto", "role.started"), ("cto", "role.finished"),
+                ("cto", "role.started"), ("cto", f"role.{outcome}"),
             ]
             assert all(event["id"] and event["at"].endswith("Z") for event in done["roleEvents"])
+            assert stored_progress(client, app, done["id"]) == [
+                {"type": "agent.progress", "schema_version": 1, "role": "cto", "state": "working"},
+                {"type": "agent.progress", "schema_version": 1, "role": "cto", "state": "finished", "outcome": outcome},
+            ]
         finally:
             runner.halt.set()
             runner.join(timeout=2)
+
+
+@pytest.mark.parametrize("team", [["editor"], ["implementer"]])
+@pytest.mark.parametrize("name,error", [("Agent", False), ("Task", True)])
+def test_cli_role_progress_matches_confirmed_results_and_rework(tmp_path, monkeypatch, team, name, error):
+    calls = []
+    async def start(*args, **kwargs):
+        calls.append(True)
+        preparing = len(calls) == 1
+        lines = claude_lines(plan_frame() if preparing else "Готово")
+        lines[1:1] = [role_call("private-id", name=name), role_call("private-id", name=name),
+                      role_result("unmatched-id"), role_result("private-id", error=error),
+                      role_result("private-id", error=error)]
+        if not preparing:
+            lines[1:1] = write_tool_events("coreteams/options.md", "# Варианты")
+        return FakeProcess(lines)
+    monkeypatch.setattr(main, "start_claude", start)
+    app = make_app(tmp_path)
+    with TestClient(app) as client:
+        sign_in(client)
+        pid, body, rid = begin(client, team=team)
+        assert "roleEvents" not in wait_run(client, pid, rid)
+        assert stored_progress(client, app, rid) == []
+        created = post(client, f"projects/{pid}/runs", {**body, "stageId": "understand", "facilitationRunId": rid})
+        assert created.status_code == 201, created.text
+        done = wait_run(client, pid, created.json()["id"])
+        outcome = "failed" if error else "completed"
+        expected = [("dev", "role.started"), ("dev", f"role.{outcome}")]
+        assert [(event["roleId"], event["type"]) for event in done["roleEvents"]] == expected
+        assert stored_progress(client, app, done["id"]) == [
+            {"type": "agent.progress", "schema_version": 1, "role": "dev", "state": "working"},
+            {"type": "agent.progress", "schema_version": 1, "role": "dev", "state": "finished", "outcome": outcome},
+        ]
+        source = done["artifacts"][0]
+        rework = post(client, f"projects/{pid}/runs", {
+            **body, "stageId": "options", "parentRunId": done["id"], "sourceArtifactId": source["id"],
+            "documentId": "options", "sourceVersion": 1, "text": "Добавить риски",
+        })
+        assert rework.status_code == 201, rework.text
+        revised = wait_run(client, pid, rework.json()["id"])
+        assert [(event["roleId"], event["type"]) for event in revised["roleEvents"]] == expected
+        assert {event["id"] for event in done["roleEvents"]}.isdisjoint(event["id"] for event in revised["roleEvents"])
+
+
+@pytest.mark.parametrize("scenario,events,expected", [
+    ("no_work", [], []),
+    ("unmatched", [role_result("unmatched")], []),
+    ("unknown", [role_call("unknown", role="general-purpose"), role_result("unknown")], []),
+    ("invalid_input", [role_call("bad", role={"private": "role"}), role_result("bad")], []),
+    ("unrelated_tool", [role_call("read", name="Read"), role_result("read")], []),
+    ("in_flight", [role_call("pending")], [("dev", "role.started")]),
+    ("unconfirmed", [role_call("pending"), role_result("pending", confirmed=False)], [("dev", "role.started")]),
+    ("later_confirmed", [role_call("pending"), role_result("pending", confirmed=False), role_result("pending")],
+     [("dev", "role.started"), ("dev", "role.completed")]),
+])
+def test_cli_role_progress_never_invents_work_or_completion(tmp_path, monkeypatch, scenario, events, expected):
+    calls = []
+    async def start(*args, **kwargs):
+        calls.append(True)
+        lines = claude_lines(plan_frame() if len(calls) == 1 else "Готово")
+        if len(calls) > 1:
+            lines[1:1] = events
+        return FakeProcess(lines)
+    monkeypatch.setattr(main, "start_claude", start)
+    app = make_app(tmp_path)
+    with TestClient(app) as client:
+        sign_in(client)
+        pid, body, rid = begin(client)
+        wait_run(client, pid, rid)
+        created = post(client, f"projects/{pid}/runs", {**body, "stageId": "understand", "facilitationRunId": rid})
+        done = wait_run(client, pid, created.json()["id"])
+        assert [(event["roleId"], event["type"]) for event in done["roleEvents"]] == expected, scenario
+
+
+def test_cli_role_progress_is_absent_before_call_and_in_flight_until_matching_result(tmp_path, monkeypatch):
+    import asyncio
+
+    before_call, call_published = ThreadEvent(), ThreadEvent()
+    allow_call, allow_result = ThreadEvent(), ThreadEvent()
+    original_output = main.process_output
+    calls = []
+    async def start(*args, **kwargs):
+        calls.append(True)
+        return FakeProcess(claude_lines(plan_frame() if len(calls) == 1 else "Готово"))
+    async def output(process):
+        if len(calls) == 1:
+            async for line in original_output(process):
+                yield line
+            return
+        before_call.set()
+        assert await asyncio.to_thread(allow_call.wait, 5)
+        yield role_call("in-flight")
+        call_published.set()
+        assert await asyncio.to_thread(allow_result.wait, 5)
+        yield role_result("in-flight")
+        async for line in original_output(process):
+            yield line
+    monkeypatch.setattr(main, "start_claude", start)
+    monkeypatch.setattr(main, "process_output", output)
+    app = make_app(tmp_path)
+    with TestClient(app) as client:
+        sign_in(client)
+        pid, body, rid = begin(client)
+        wait_run(client, pid, rid)
+        try:
+            created = post(client, f"projects/{pid}/runs", {**body, "stageId": "understand", "facilitationRunId": rid})
+            eid = created.json()["id"]
+            assert before_call.wait(2)
+            before = client.get(f"/api/v2/projects/{pid}/runs/{eid}").json()
+            assert before["status"] == "running" and before["roleEvents"] == []
+            allow_call.set()
+            assert call_published.wait(2)
+            active = client.get(f"/api/v2/projects/{pid}/runs/{eid}").json()
+            assert active["status"] == "running"
+            assert [(event["roleId"], event["type"]) for event in active["roleEvents"]] == [("dev", "role.started")]
+            allow_result.set()
+            done = wait_run(client, pid, eid)
+            assert [event["type"] for event in done["roleEvents"]] == ["role.started", "role.completed"]
+        finally:
+            allow_call.set()
+            allow_result.set()
+
+
+def test_legacy_cli_product_does_not_publish_role_progress(tmp_path, monkeypatch):
+    async def start(*args, **kwargs):
+        lines = claude_lines("Готово")
+        lines[1:1] = [role_call("legacy"), role_result("legacy")]
+        return FakeProcess(lines)
+    monkeypatch.setattr(main, "start_claude", start)
+    app = make_app(tmp_path)
+    with TestClient(app) as client:
+        sign_in(client)
+        body = plan()
+        pid = post(client, "projects", body).json()["id"]
+        created = post(client, f"projects/{pid}/runs", {**body, "stageId": "understand"})
+        done = wait_run(client, pid, created.json()["id"])
+        assert "roleEvents" not in done
+        assert stored_progress(client, app, done["id"]) == []
+
+
+def test_historical_malformed_role_state_is_redacted_through_workspace_load(tmp_path, monkeypatch):
+    calls = []
+    async def start(*args, **kwargs):
+        calls.append(True)
+        return FakeProcess(claude_lines(plan_frame() if len(calls) == 1 else "Готово"))
+    monkeypatch.setattr(main, "start_claude", start)
+    app = make_app(tmp_path)
+    with TestClient(app) as client:
+        sign_in(client)
+        pid, body, rid = begin(client)
+        wait_run(client, pid, rid)
+        created = post(client, f"projects/{pid}/runs", {**body, "stageId": "understand", "facilitationRunId": rid})
+        eid = created.json()["id"]
+        assert wait_run(client, pid, eid)["roleEvents"] == []
+        attempt_id = technical_ids(client, app, eid)[0]
+        async def seed_history():
+            async with app.state.database.session() as db:
+                attempt = await db.get(Run, attempt_id)
+                for payload in [
+                    {"role": "dev", "state": []},
+                    {"role": "dev", "state": {}},
+                    {"role": "private-role", "state": "finished"},
+                    {"role": "dev", "state": "finished"},
+                ]:
+                    attempt.next_event_seq += 1
+                    db.add(Event(run_id=attempt_id, seq=attempt.next_event_seq, type="agent.progress", payload=payload))
+                await db.commit()
+        client.portal.call(seed_history)
+        restored = client.get(f"/api/v2/projects/{pid}/runs/{eid}")
+        assert restored.status_code == 200, restored.text
+        assert [(event["roleId"], event["type"]) for event in restored.json()["roleEvents"]] == [("dev", "role.finished")]
+
+
+def test_historical_role_progress_is_validated_when_projected():
+    from datetime import datetime, timezone
+
+    from backend.models import ProductRun
+    from backend.product import Chain
+
+    at = datetime(2026, 12, 17, tzinfo=timezone.utc)
+    run = Run(id="attempt", status="completed", next_event_seq=7)
+    chain = Chain(ProductRun(id="product", stage_id="understand"),
+                  links=[(ProjectRun(created_at=at), run)], facilitated_execution=True)
+    payloads = [
+        {"role": "dev", "state": "working", "outcome": "failed"},
+        {"role": "dev", "state": "finished"},
+        {"role": "dev", "state": "finished", "outcome": "completed"},
+        {"role": "dev", "state": "finished", "outcome": "failed"},
+        {"role": "dev", "state": "finished", "outcome": "private"},
+        {"role": "private-role", "state": "finished"},
+        {"state": "finished"},
+    ]
+    chain.role_events = [Event(run_id="attempt", seq=index, type="agent.progress", payload=payload, created_at=at)
+                         for index, payload in enumerate(payloads)]
+    assert [(event["roleId"], event["type"]) for event in chain.snapshot()["roleEvents"]] == [
+        ("dev", "role.started"), ("dev", "role.finished"), ("dev", "role.completed"),
+        ("dev", "role.failed"), ("dev", "role.finished"),
+    ]

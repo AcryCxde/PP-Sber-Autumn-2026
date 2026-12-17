@@ -47,7 +47,7 @@ from backend.parser import (
     parse_event,
 )
 from backend.projects import RUN_KINDS, PreparedRun, ProjectRunError, accepted_items, cli_question_id, link_run, owned_project, prepare_run, previous_stage_answers, question_key, stage_phase, stage_runs
-from backend.public_events import TERMINAL_EVENT_TYPES, message_created_event, project_public_event_data, question_asked_event
+from backend.public_events import PUBLIC_AGENT_ROLES, TERMINAL_EVENT_TYPES, message_created_event, project_public_event_data, question_asked_event
 from backend.repository import (
     TERMINAL_RUN_STATUSES,
     RunAcceptanceError,
@@ -689,6 +689,7 @@ async def execute_cli_run(
     cli_question_repairs = 0
     usage = dict(checkpoint.usage) if checkpoint else {}
     preparation_stages: list[dict[str, str]] | None = None
+    facilitated_execution = False
 
     async def publish_event(event_data: dict[str, Any]) -> Event:
         async with app_state.database.session() as session:
@@ -913,10 +914,13 @@ async def execute_cli_run(
             product = await session.scalar(select(ProductRun).join(
                 ProjectRun, ProjectRun.product_run_id == ProductRun.id,
             ).where(ProjectRun.run_id == run_id))
-            if product is not None and product.stage_id == FACILITATION_STAGE:
+            if product is not None:
                 project = await session.get(Project, product.project_id)
                 if project is not None and (project.product or {}).get("workflow") == "facilitated":
-                    preparation_stages = project.product["stages"]
+                    if product.stage_id == FACILITATION_STAGE:
+                        preparation_stages = project.product["stages"]
+                    else:
+                        facilitated_execution = True
         workspace = conversation_workspace(
             app_state.workspace_root,
             conversation_id,
@@ -984,6 +988,8 @@ async def execute_cli_run(
             questions.clear()
             unresolved_question_calls: list[NormalizedEvent] = []
             tool_calls.clear()
+            role_calls: dict[str, str] = {}
+            finished_role_calls: set[str] = set()
             tool_seen = False
             model_failed = False
             process = await start_claude(
@@ -1023,11 +1029,28 @@ async def execute_cli_run(
                                 questions = cli_questions(event_data.get("input")) or questions
                         if event_data.get("tool_id"):
                             tool_calls[str(event_data["tool_id"])] = event_data
+                        tool_id = event_data.get("tool_id")
+                        tool_input = event_data.get("input")
+                        role = tool_input.get("subagent_type") if isinstance(tool_input, dict) else None
+                        if (facilitated_execution and event_data.get("name") in ("Agent", "Task")
+                                and isinstance(tool_id, str) and tool_id
+                                and tool_id not in role_calls and tool_id not in finished_role_calls
+                                and role in PUBLIC_AGENT_ROLES):
+                            role_calls[tool_id] = role
+                            await publish_event({"type": "agent.progress", "role": role, "state": "working"})
                         continue
 
                     if event_type == "tool_result":
                         tool_seen = True
                         tool_id = event_data.get("tool_id")
+                        if (isinstance(tool_id, str) and tool_id in role_calls
+                                and event_data.get("result_confirmed") is True):
+                            role = role_calls.pop(tool_id)
+                            finished_role_calls.add(tool_id)
+                            await publish_event({
+                                "type": "agent.progress", "role": role, "state": "finished",
+                                "outcome": "failed" if event_data.get("is_error") is True else "completed",
+                            })
                         tool_call = tool_calls.pop(str(tool_id), None) if tool_id else None
                         if (
                             project_cli

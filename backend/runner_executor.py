@@ -340,11 +340,13 @@ async def run_via_runner(
                         pending_messages.append(message)
                     else:
                         await publish(message)
-                elif kind in {"role.started", "role.completed"} and payload.get("role_id") in PUBLIC_AGENT_ROLES:
+                elif (preparation_stages is None and kind in {"role.started", "role.completed"}
+                      and payload.get("role_id") in PUBLIC_AGENT_ROLES):
                     await publish({
                         "type": "agent.progress",
                         "role": payload["role_id"],
                         "state": "working" if kind == "role.started" else "finished",
+                        **({"outcome": payload.get("outcome")} if kind == "role.completed" else {}),
                     })
                 elif kind == "artifact.created":
                     if preparation_stages is not None:

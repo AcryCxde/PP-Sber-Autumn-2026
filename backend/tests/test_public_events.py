@@ -81,3 +81,34 @@ def test_agent_progress_uses_only_known_roles_and_status() -> None:
         "type": "agent.progress", "schema_version": 1, "role": "dev", "state": "working",
     }
     assert project_public_event_data({**event, "role": "/private/path"})["type"] == "legacy.redacted"
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed"])
+def test_finished_agent_progress_preserves_only_public_outcome(outcome) -> None:
+    event = {
+        "type": "agent.progress", "role": "dev", "state": "finished", "outcome": outcome,
+        "input": {"prompt": "private"}, "content": "private result", "tool_id": "private-id",
+    }
+    expected = {
+        "type": "agent.progress", "schema_version": 1,
+        "role": "dev", "state": "finished", "outcome": outcome,
+    }
+    assert validate_public_event_data(event) == expected
+    assert project_public_event_data(event) == expected
+
+
+@pytest.mark.parametrize("state,outcome", [
+    ("working", "completed"), ("working", "failed"), ("finished", "secret"),
+    ("finished", {"private": "result"}), ("finished", None),
+])
+def test_agent_progress_omits_unconfirmed_or_invalid_outcome(state, outcome) -> None:
+    event = {"type": "agent.progress", "role": "dev", "state": state, "outcome": outcome}
+    expected = {"type": "agent.progress", "schema_version": 1, "role": "dev", "state": state}
+    assert validate_public_event_data(event) == expected
+    assert project_public_event_data(event) == expected
+
+
+def test_legacy_finished_progress_remains_outcome_less() -> None:
+    assert project_public_event_data({"type": "agent.progress", "role": "dev", "state": "finished"}) == {
+        "type": "agent.progress", "schema_version": 1, "role": "dev", "state": "finished",
+    }
