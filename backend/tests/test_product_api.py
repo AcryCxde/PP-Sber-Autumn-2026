@@ -282,7 +282,8 @@ def test_docx_is_rejected_before_run_acceptance_when_executor_cannot_export(tmp_
         response = post(client, f"projects/{project_id}/runs", {
             **body, "stageId": "understand", "fileIds": [],
         })
-    assert capabilities.json() == {"outputFormats": {"md": True, "docx": False}}
+    assert capabilities.json()["outputFormats"] == {"md": True, "docx": False}
+    assert capabilities.json()["defaultDownloadFormat"] == "html"
     assert response.status_code == 503
     assert response.json()["code"] == "output_format_unavailable"
 

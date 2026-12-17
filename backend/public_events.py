@@ -167,6 +167,9 @@ def project_public_event_data(event_data: Mapping[str, Any]) -> dict[str, Any]:
         if role not in PUBLIC_AGENT_ROLES or state not in ("working", "finished"):
             return legacy_redacted_event()
         projected.update(role=role, state=state)
+        outcome = event_data.get("outcome")
+        if state == "finished" and outcome in ("completed", "failed"):
+            projected["outcome"] = outcome
     elif event_type == "artifact.saved":
         path = _safe_relative_path(event_data.get("path"))
         if path is None:

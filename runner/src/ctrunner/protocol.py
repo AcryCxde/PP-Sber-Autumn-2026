@@ -32,6 +32,13 @@ class MessageCmd:
     stage: str | None = None
     input_files: tuple[str, ...] = ()  # пути относительно /workspace/project
     output: OutputSpec | None = None
+    tool_policy: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.tool_policy not in (None, "read_only_preparation"):
+            raise ProtocolError("unsupported tool_policy")
+        if self.tool_policy is not None and self.output is not None:
+            raise ProtocolError("preparation cannot request output")
 
 
 @final
@@ -115,7 +122,10 @@ def _output(value: object) -> OutputSpec | None:
     if value is None:
         return None
     if not isinstance(value, dict) or set(value) != {
-        "format", "canonical_path", "export_path", "generator"
+        "format",
+        "canonical_path",
+        "export_path",
+        "generator",
     }:
         raise ProtocolError("field 'output' must be an exact output specification")
     if value.get("format") != "docx" or value.get("generator") != "coreteams-docx-node-v1":
@@ -138,6 +148,12 @@ def _list_of(raw: Mapping[str, object], key: str, limit: int) -> list[object]:
     return value
 
 
+def _tool_policy(value: object) -> str | None:
+    if value is None or (isinstance(value, str) and value == "read_only_preparation"):
+        return value
+    raise ProtocolError("unsupported tool_policy")
+
+
 def parse_message(command_id: str, raw: Mapping[str, object]) -> MessageCmd:
     """Граница: `roles`, `stage`, `input_files` необязательны; `null` — то же, что отсутствие."""
     stage = raw.get("stage")
@@ -148,6 +164,7 @@ def parse_message(command_id: str, raw: Mapping[str, object]) -> MessageCmd:
         None if stage is None else _label(stage, "stage"),
         tuple(_input_path(p) for p in _list_of(raw, "input_files", MAX_INPUT_FILES)),
         _output(raw.get("output")),
+        _tool_policy(raw.get("tool_policy")),
     )
 
 

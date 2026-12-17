@@ -5,6 +5,8 @@
 Полный прогон с живой моделью и прогон в k3s при подготовке документа не выполнялись.
 Локальные тесты/fixture/smoke не подтверждают production readiness.
 
+Сценарии ниже описывают прежние V2-проекты. Для нового пути PPS-293 с этапом подготовки, явным принятием плана и форматами HTML/DOCX/MD используйте [приёмку обеих персон](../../web-product/docs/acceptance.md#pps-293--две-персоны-в-product).
+
 ## 1. Границы и подготовка
 
 - Запуск backend/frontend: [RUN_APPLICATION](../RUN_APPLICATION.md); продуктовый React workspace и его dev-режим: [web-product](../../web-product/README.md). Проверять именно V2 workspace, не статический пример и не свободный чат. Для отдельно запущенного web-product используется его dev-server (4191); `/product/` — путь собранного интерфейса в Docker stack.

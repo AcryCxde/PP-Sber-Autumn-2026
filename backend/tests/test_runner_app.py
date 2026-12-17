@@ -51,6 +51,21 @@ def test_capabilities_are_recorded_without_dropping_docx(tmp_path):
             assert app.state.runner_bridge.connected_capability("docx_export_v1")
 
 
+def test_queued_preparation_is_not_delivered_to_reconnected_legacy_runner(tmp_path):
+    transport = RunnerTransport(tmp_path / "transport.db")
+    transport.message("p1", "prepare-1", "prepare-1", "prepare", tool_policy="read_only_preparation")
+    app = create_runner_app(transport, {"p1": "test-token-p1"})
+    with TestClient(app) as client:
+        with client.websocket_connect("/v1/runner", headers={"Authorization": "Bearer test-token-p1"}) as ws:
+            ws.send_json({"v": 1, "type": "hello", "project_id": "p1", "runner_version": "old",
+                          "last_seq": 0, "session_id": None, "capabilities": {"docx_export_v1": True}})
+            assert ws.receive_json()["type"] == "welcome"
+            with pytest.raises(WebSocketDisconnect):
+                ws.receive_json()
+        assert not app.state.runner_bridge.is_connected("p1")
+        assert not app.state.runner_bridge.supports("p1", "docx_export_v1")
+
+
 def test_duplicate_project_connection_and_wrong_wire_version(tmp_path):
     app = create_runner_app(RunnerTransport(tmp_path / "transport.db"), {"p1": "test-token-p1"})
     hello = {"v": 1, "type": "hello", "project_id": "p1",

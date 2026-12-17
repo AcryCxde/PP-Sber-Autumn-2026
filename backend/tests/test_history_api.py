@@ -161,7 +161,8 @@ def make_app(
     )
 
 
-async def test_start_claude_allows_file_edits_without_unsafe_bypass(monkeypatch) -> None:
+@pytest.mark.parametrize("preparation", [False, True])
+async def test_start_claude_allows_file_edits_without_unsafe_bypass(monkeypatch, preparation) -> None:
     captured: dict[str, object] = {}
     stdin = CapturingStdin()
 
@@ -180,12 +181,21 @@ async def test_start_claude_allows_file_edits_without_unsafe_bypass(monkeypatch)
         "Create a file",
         "/isolated/workspace",
         "session-1",
+        preparation=preparation,
     )
 
     arguments = captured["arguments"]
     assert isinstance(arguments, list)
     assert arguments[arguments.index("--permission-mode") + 1] == "acceptEdits"
     assert "--dangerously-skip-permissions" not in arguments
+    if preparation:
+        assert arguments[arguments.index("--tools") + 1] == "Read,Glob,Grep,AskUserQuestion"
+        assert "--strict-mcp-config" in arguments
+        assert arguments[arguments.index("--mcp-config") + 1] == '{"mcpServers":{}}'
+        assert "--disable-slash-commands" in arguments
+        assert arguments[arguments.index("--setting-sources") + 1] == ""
+    else:
+        assert "--tools" not in arguments and "--strict-mcp-config" not in arguments
     assert arguments[arguments.index("--resume") + 1] == "session-1"
     assert captured["options"]["cwd"] == "/isolated/workspace"
     assert captured["options"]["stderr"] == main_module.subprocess.PIPE

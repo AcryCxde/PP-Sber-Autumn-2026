@@ -26,6 +26,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.model_routing import MODEL_ERROR_MESSAGES, RETRYABLE_MODEL_ERRORS
 from backend.models import Artifact, ArtifactApproval, ArtifactExport, Event, ProductRun, Project, ProjectRun, Run
+from backend.product_facilitation import (
+    FACILITATION_STAGE, MAX_PREPARATION_RETRIES, PREPARATION_ERRORS, FacilitatorPlan,
+)
 from backend.public_events import project_public_event_data
 from backend.repository import ACTIVE_RUN_STATUSES, TERMINAL_RUN_STATUSES
 
@@ -182,10 +185,16 @@ def implementer_rules(plan: dict[str, Any], *, cli_question_protocol: bool = Fal
     rules = [
         "",
         "## Правила ответственного за реализацию",
-        "Перед сохранением любого документа проверь, был ли уже диалог о самых важных неизвестных. "
-        "Если уточнений ещё не было и не подтверждён хотя бы один существенный параметр испытания, "
-        "сначала обязательно задай один главный уточняющий вопрос, даже если можно написать черновик. "
-        "Не заменяй вопрос предложением в конце отчёта. Ответа дождись до сохранения документов.",
+        *(["Согласованная подготовка уже пройдена. Используй её принятые ответы как подтверждённые вводные; "
+           "не начинай новую обязательную анкету и не повторяй отвеченные вопросы. Достаточный бриф может "
+           "дать согласованный план без вопроса. Новый вопрос нужен только если без ответа нельзя продолжить."]
+          if plan.get("acceptedPreparation") else []),
+        *([] if plan.get("acceptedPreparation") else [
+            "Перед сохранением любого документа проверь, был ли уже диалог о самых важных неизвестных. "
+            "Если уточнений ещё не было и не подтверждён хотя бы один существенный параметр испытания, "
+            "сначала обязательно задай один главный уточняющий вопрос, даже если можно написать черновик. "
+            "Не заменяй вопрос предложением в конце отчёта. Ответа дождись до сохранения документов.",
+        ]),
         "Не спрашивай повторно то, на что пользователь уже ответил. Ответ «неизвестно» сохраняй как "
         "неизвестное. Если после ответа безопасный следующий шаг уже можно описать, не спрашивай всё подряд, "
         "а подготовь документ с оставшимися неизвестными и одним минимальным шагом.",
@@ -223,6 +232,22 @@ def initial_prompt(plan: dict[str, Any], material_names: list[str], *, cli_quest
         *_rules(),
         *implementer_rules(plan, cli_question_protocol=cli_question_protocol),
     ]
+    if plan.get("acceptedPreparation"):
+        if cli_question_protocol and IMPLEMENTER_ROLE not in plan["team"]:
+            lines.append(
+                "Если без ответа пользователя продолжать нельзя, выведи ровно одну строку без Markdown, "
+                "пояснений или вызова Write и остановись: "
+                f'{CLI_QUESTION_MARKER} {{"question":"Один вопрос пользователю?"}}'
+            )
+        lines.append(
+            "Подготовка согласована: теперь подключи подходящего специалиста Core Team Framework. "
+            "Если инструмент Agent доступен, вызови Agent для одной точечной проверки, выбрав подходящую роль "
+            "из доступных subagent_type; ID выбранной продуктовой роли не обязательно является subagent_type. "
+            "Передай только нужные вводные и ограничь проверку анализом этих данных, без исследований, обхода "
+            "репозитория, изменений и внешнего исполнения. Дождись ответа и обобщи его в документе. "
+            "Указывай только роли, которые действительно ответили. Если Agent недоступен, честно отметь это; "
+            "не выдумывай участие команды, выполнение проверок или внешний результат."
+        )
     return "\n".join(lines)
 
 
@@ -364,6 +389,17 @@ class Chain:
     messages: dict[str, list[Event]] = field(default_factory=dict)
     questions: dict[str, Event] = field(default_factory=dict)
     documents: list[DocumentVersion] = field(default_factory=list)
+    facilitation: bool = False
+    facilitated_execution: bool = False
+    role_events: list[Event] = field(default_factory=list)
+
+    @property
+    def facilitator_plan(self) -> FacilitatorPlan | None:
+        if not self.facilitation or self.last is None or self.last.status != "completed" or self.question():
+            return None
+        saved = self.links[-1][0].confirmed_answer or {}
+        value = saved.get("facilitatorPlan")
+        return FacilitatorPlan.model_validate(value) if value is not None else None
 
     @property
     def last(self) -> Run | None:
@@ -440,6 +476,15 @@ class Chain:
                         "text": text.strip(),
                         "at": iso(event.created_at),
                     })
+            if self.facilitation and not (link.confirmed_answer or {}).get("cliSameRun"):
+                event = self.questions.get(run.id)
+                if event is not None:
+                    projected = project_public_event_data({**event.payload, "type": event.type})
+                    for question in projected.get("questions") or []:
+                        messages.append({
+                            "id": f"{run.id}:{event.seq}", "role": "facilitator",
+                            "text": question["text"], "at": iso(event.created_at),
+                        })
             if run.status in TERMINAL_RUN_STATUSES and run.status != "completed":
                 text = (
                     "Исход запуска неизвестен: проверьте сохранённые документы."
@@ -466,9 +511,30 @@ class Chain:
             "messages": messages,
             "artifacts": [item.public() for item in self.documents],
         }
+        if self.facilitated_execution:
+            attempt_order = {run.id: index for index, (_, run) in enumerate(self.links)}
+            role_events: list[dict[str, Any]] = []
+            for event in sorted(self.role_events, key=lambda event: (attempt_order[event.run_id], event.seq)):
+                projected = project_public_event_data({**event.payload, "type": event.type})
+                if projected["type"] != "agent.progress":
+                    continue
+                event_type = "role.started" if projected["state"] == "working" else "role.finished"
+                if projected.get("outcome") in ("completed", "failed"):
+                    event_type = f"role.{projected['outcome']}"
+                role_events.append({
+                    "id": f"{event.run_id}:{event.seq}", "roleId": projected["role"],
+                    "type": event_type, "at": iso(event.created_at),
+                })
+            snapshot["roleEvents"] = role_events
+        if self.facilitation:
+            snapshot["facilitation"] = True
+            if self.facilitator_plan is not None:
+                snapshot["facilitatorPlan"] = self.facilitator_plan.model_dump()
         if self.last is not None and self.last.error_code:
             snapshot["errorCode"] = self.last.error_code
-            if self.last.status == "failed" and self.last.error_code in RETRYABLE_MODEL_ERRORS:
+            retryable = RETRYABLE_MODEL_ERRORS | (PREPARATION_ERRORS if self.facilitation else frozenset())
+            if (self.last.status == "failed" and self.last.error_code in retryable
+                    and (not self.facilitation or sum(link.kind == "retry" for link, _ in self.links) < MAX_PREPARATION_RETRIES)):
                 snapshot["retryAttemptId"] = self.last.id
         retries = sum(link.kind == "retry" for link, _ in self.links)
         if retries:
@@ -522,7 +588,10 @@ async def load_workspace(session: AsyncSession, project: Project) -> Workspace:
         .where(ProductRun.project_id == project.id)
         .order_by(ProductRun.created_at, ProductRun.id)
     ))
-    chains = {item.id: Chain(item) for item in products}
+    chains = {item.id: Chain(
+        item, facilitation=(project.product or {}).get("workflow") == "facilitated" and item.stage_id == FACILITATION_STAGE,
+        facilitated_execution=(project.product or {}).get("workflow") == "facilitated" and item.stage_id != FACILITATION_STAGE,
+    ) for item in products}
     rows = (await session.execute(
         select(ProjectRun, Run)
         .join(Run, Run.id == ProjectRun.run_id)
@@ -540,12 +609,15 @@ async def load_workspace(session: AsyncSession, project: Project) -> Workspace:
     if owner:
         for event in await session.scalars(
             select(Event)
-            .where(Event.run_id.in_(list(owner)), Event.type.in_({"message.created", "question.asked"}))
+            .where(Event.run_id.in_(list(owner)), Event.type.in_({"message.created", "question.asked", "agent.progress"}))
             .order_by(Event.run_id, Event.seq)
         ):
             chain = owner[event.run_id]
             if event.type == "question.asked":
                 chain.questions[event.run_id] = event
+            elif event.type == "agent.progress":
+                if chain.facilitated_execution:
+                    chain.role_events.append(event)
             else:
                 chain.messages.setdefault(event.run_id, []).append(event)
 
@@ -587,6 +659,8 @@ async def load_workspace(session: AsyncSession, project: Project) -> Workspace:
     # Запуски рабочего пространства идут строго по очереди, поэтому порядок цепочек и
     # порядок артефактов внутри цепочки задают историю версий каждого документа.
     for chain in chains.values():
+        if chain.facilitation:
+            continue
         for artifact in (
             item for item in artifacts
             if owner[item.run_id] is chain

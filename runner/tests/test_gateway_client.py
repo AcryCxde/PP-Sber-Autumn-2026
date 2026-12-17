@@ -62,6 +62,7 @@ async def test_hello_then_events_after_welcome(tmp_path: Path) -> None:
                 "session_id": "s-1", "last_seq": 3,
                 "capabilities": {
                     "docx_export_v1": True,
+                    "read_only_preparation_v1": True,
                     "harness_diagnostic_rejection_v1": True,
                 },
             }  # fmt: skip

@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     runner_docx_export_enabled: bool = False
     runner_docx_max_source_bytes: int = Field(default=2 * 1024 * 1024, gt=0)
     runner_docx_max_output_bytes: int = Field(default=20 * 1024 * 1024, gt=0)
+    # Delivery conversion is independent of the generation executor/format.
+    # Separate Node 24 runtime: do not replace the Node used by Claude CLI.
+    product_docx_node: Path = Path("/opt/coreteams-docx/node")
+    product_docx_cli: Path = Path("/opt/coreteams-docx/src/cli.mjs")
+    # Converter-only cap; V2 downloads also have a 35s total handler budget
+    # (34s work + 1s teardown), so remaining request time can shorten this.
+    product_docx_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
     # Сколько файлов, изменённых агентом не через Write, подбирать после запуска в режиме cli.
     artifact_scan_max_files: int = Field(default=50, ge=0)
     artifact_scan_max_entries: int = Field(default=10000, ge=1)

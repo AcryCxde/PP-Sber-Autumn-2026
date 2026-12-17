@@ -255,8 +255,10 @@ class RunnerTransport:
     def message(self, project: str, run_id: str, client_request_id: str, text: str,
                 *, roles: list[str] | None = None, stage: str | None = None,
                 input_files: list[str] | None = None, output: dict[str, str] | None = None,
-                backend_run_id: str | None = None) -> dict[str, Any]:
+                backend_run_id: str | None = None, tool_policy: str | None = None) -> dict[str, Any]:
         _id(run_id)
+        if tool_policy not in (None, "read_only_preparation") or tool_policy is not None and output is not None:
+            raise TransportError("invalid_tool_policy")
         if (not isinstance(project, str) or not project or not isinstance(text, str) or not text
                 or not isinstance(client_request_id, str) or not client_request_id):
             raise TransportError("invalid_message")
@@ -282,7 +284,8 @@ class RunnerTransport:
             if exported != canonical.removesuffix(".md") + ".docx":
                 raise TransportError("invalid_output")
         command = {"v": 1, "type": "command", "id": run_id, "kind": "message", "text": text}
-        for name, value in (("roles", roles), ("stage", stage), ("input_files", input_files), ("output", output)):
+        for name, value in (("roles", roles), ("stage", stage), ("input_files", input_files), ("output", output),
+                            ("tool_policy", tool_policy)):
             if value is not None:
                 command[name] = value
         with self._db() as db:

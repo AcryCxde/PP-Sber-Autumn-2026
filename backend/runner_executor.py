@@ -31,6 +31,7 @@ from backend.harness_estimate import catch_up
 from backend.containers import ContainerError, ContainerManager
 from backend.models import Artifact, ArtifactExport, Event, ProductRun, Project, ProjectRun
 from backend.projects import open_questions, previous_stage_answers, question_key
+from backend.product_facilitation import FACILITATION_STAGE, parse_plan_frame
 from backend.materials import conversation_materials, materials_note
 from backend.public_events import PUBLIC_AGENT_ROLES, message_created_event, question_asked_event
 from backend.repository import (
@@ -93,6 +94,7 @@ async def run_via_runner(
     saved_artifacts: dict[str, tuple[int, str, int, str]] = {}
     keep_transport_run = False
     terminal_error: BaseException | None = None
+    preparation_stages: list[dict[str, str]] | None = None
 
     async def publish(event_data: dict[str, Any]) -> Event:
         async with database.session() as session:
@@ -206,6 +208,10 @@ async def run_via_runner(
                 .join(ProjectRun, ProjectRun.product_run_id == ProductRun.id)
                 .where(ProjectRun.run_id == run_id)
             )
+            if product is not None and product.stage_id == FACILITATION_STAGE:
+                project_row = await session.get(Project, product.project_id)
+                if project_row is not None and (project_row.product or {}).get("workflow") == "facilitated":
+                    preparation_stages = project_row.product["stages"]
             if product is not None and product.output_format == "docx":
                 if not app_state.settings.runner_docx_export_enabled:
                     raise RunnerRunError("output_format_unavailable")
@@ -223,6 +229,14 @@ async def run_via_runner(
                         "generator": "coreteams-docx-node-v1",
                     }
         await manager.ensure_running(project, run_id=run_id)
+        if preparation_stages is not None:
+            deadline = time.monotonic() + app_state.settings.runner_connect_timeout_seconds
+            while not manager.bridge.is_connected(project):
+                if time.monotonic() >= deadline:
+                    raise RunnerRunError("runner_preparation_unavailable")
+                await asyncio.sleep(POLL_SECONDS)
+            if not manager.bridge.supports(project, "read_only_preparation_v1"):
+                raise RunnerRunError("runner_preparation_unavailable")
         if product is not None and product.output_format == "docx":
             deadline = time.monotonic() + app_state.settings.runner_connect_timeout_seconds
             while not manager.bridge.is_connected(project):
@@ -245,6 +259,12 @@ async def run_via_runner(
             previous_answers: dict[str, str] = {}
             classic_project = link is not None and link.product_run_id is None
             agent_led = False
+            if preparation_stages is not None and link is not None:
+                for evidence in await session.scalars(select(ProjectRun.confirmed_answer).where(
+                    ProjectRun.product_run_id == link.product_run_id,
+                )):
+                    if evidence and evidence.get("accepted"):
+                        previous_answers.update({question_key(item["question"]): item["answer"] for item in evidence.get("items", [])})
             if classic_project:
                 agent_led = await session.scalar(select(ProjectRun.run_id).where(
                     ProjectRun.project_id == link.project_id, ProjectRun.kind == "facilitate",
@@ -252,6 +272,13 @@ async def run_via_runner(
                 previous_answers = {
                     key: item["answer"] for key, item in (await previous_stage_answers(session, link)).items()
                 }
+        if preparation_stages is not None and link is not None and link.kind == "answer" and (
+            accepted_answer is None or not accepted_answer.get("transportRunId")
+            or not accepted_answer.get("transportQuestionId")
+        ):
+            raise RunnerRunError("runner_question_unavailable")
+        if accepted_answer is not None and link is not None and link.kind != "answer" and "acceptedPreparation" in accepted_answer:
+            accepted_answer = None
         if accepted_answer is not None and accepted_answer.get("source") == "checklist":
             raise RunnerRunError("runner_question_unavailable")
         if accepted_answer is not None and (
@@ -284,6 +311,7 @@ async def run_via_runner(
             transport.message(
                 project, transport_run, run_id, content + materials_note(materials),
                 output=output_spec, backend_run_id=run_id,
+                tool_policy="read_only_preparation" if preparation_stages is not None else None,
             )
 
         # A linked backend attempt can start or continue a single physical runner run.
@@ -308,22 +336,26 @@ async def run_via_runner(
                     parts.append(payload["text"].strip())
                     role = payload.get("role_id")
                     message = message_created_event(parts[-1], role=role if role in PUBLIC_AGENT_ROLES else "claude")
-                    if classic_project:
+                    if classic_project or preparation_stages is not None:
                         pending_messages.append(message)
                     else:
                         await publish(message)
-                elif kind in {"role.started", "role.completed"} and payload.get("role_id") in PUBLIC_AGENT_ROLES:
+                elif (preparation_stages is None and kind in {"role.started", "role.completed"}
+                      and payload.get("role_id") in PUBLIC_AGENT_ROLES):
                     await publish({
                         "type": "agent.progress",
                         "role": payload["role_id"],
                         "state": "working" if kind == "role.started" else "finished",
+                        **({"outcome": payload.get("outcome")} if kind == "role.completed" else {}),
                     })
                 elif kind == "artifact.created":
+                    if preparation_stages is not None:
+                        raise RunnerRunError("facilitator_plan_invalid")
                     await save_artifact(payload)
                 elif kind == "usage.reported":
                     usage = payload
                 elif kind == "user.answer.accepted" and accepted_answer is not None:
-                    if link and link.product_run_id is None and not accepted_answer.get("accepted"):
+                    if link and (link.product_run_id is None or preparation_stages is not None) and not accepted_answer.get("accepted"):
                         accepted_answer = {**accepted_answer, "accepted": True}
                         async with database.session() as session:
                             await session.execute(update(ProjectRun).where(
@@ -334,6 +366,17 @@ async def run_via_runner(
                             question_key(item["question"]): item["answer"] for item in accepted_answer["items"]
                         })
                 elif kind == "facilitator.question":
+                    if preparation_stages is not None:
+                        if (len(payload["questions"]) != 1
+                                or question_key(payload["questions"][0]["text"]) in previous_answers):
+                            raise RunnerRunError("runner_question_unavailable")
+                        pending_messages.clear()
+                        parts.clear()
+                        async with database.session() as session:
+                            await session.execute(update(ProjectRun).where(ProjectRun.run_id == run_id).values(
+                                confirmed_answer={**(accepted_answer or {}), "askedTransportQuestionId": payload["question_id"]},
+                            ))
+                            await session.commit()
                     if classic_project:
                         # Display the structured question in its form. Model prose can preview later questions.
                         pending_messages.clear()
@@ -356,7 +399,7 @@ async def run_via_runner(
                                 **(accepted_answer or {}), "askedTransportQuestionId": payload["question_id"],
                             }))
                             await session.commit()
-                    else:
+                    elif preparation_stages is None:
                         text = question_text(payload)
                         parts.append(text)
                         await publish(message_created_event(text))
@@ -368,8 +411,21 @@ async def run_via_runner(
                         question_key(text) not in previous_answers for text in open_questions(parts[-1])
                     ):
                         raise RunnerRunError("runner_question_unavailable")
-                    for message in pending_messages:
-                        await publish(message)
+                    if preparation_stages is not None:
+                        prepared = parse_plan_frame("\n".join(parts), preparation_stages)
+                        if prepared is None:
+                            raise RunnerRunError("facilitator_plan_invalid")
+                        async with database.session() as session:
+                            current = await session.get(ProjectRun, run_id)
+                            current.confirmed_answer = {
+                                **(current.confirmed_answer or {}), "facilitatorPlan": prepared.model_dump(),
+                            }
+                            await session.commit()
+                        await publish(message_created_event(prepared.summary))
+                        parts.clear()
+                    else:
+                        for message in pending_messages:
+                            await publish(message)
                     run_status, done = "completed", True
                 elif kind == "run.failed":
                     run_status, error_code, done = "failed", f"runner_{payload['code']}", True
@@ -447,6 +503,8 @@ async def run_via_runner(
                     transport.abandon(project, transport_run, error_code or "gateway_failed")
                 except TransportError:
                     pass
+        if preparation_stages is not None:
+            parts.clear()
         terminal_event = await asyncio.shield(finalize())
 
     if terminal_error is not None:

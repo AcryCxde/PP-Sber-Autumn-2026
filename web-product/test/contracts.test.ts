@@ -273,6 +273,33 @@ test("19: corrupted input bytes stop BEFORE upload/start", async () => {
   await assert.rejects(api.upload("p1", "f1", "input.txt", new Blob(["changed bytes"]), "0".repeat(64)), /SHA-256/);
   assert.equal(called, false);
 });
+test("facilitated preparation uses existing create/runs/answers/poll routes and exact fork ID", async () => {
+  const calls: { url: string; body: Record<string, unknown> | undefined }[] = [];
+  const question = { id: "exact-fork", questions: [{ text: "Срок проверки?", header: null, options: [], multi_select: false, allow_custom: true }] };
+  const snapshot = { ...base(), stageId: "facilitation", facilitation: true, status: "waiting_for_input", question };
+  const api = new CtfApi("http://fixture.invalid/api/v2", true, async (url, init) => {
+    calls.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    return Response.json(String(url).endsWith("/projects") ? { id: "project-1" } : snapshot);
+  });
+  const p = { ...newProject(), workflow: "facilitated" as const };
+  const payload = { ...projectPayload(p), stageId: "facilitation", fileIds: [] };
+  const id = await api.create(projectPayload(p), "create-op");
+  const route = `projects/${id}/runs`;
+  const started = await api.run(route, payload, "prepare-op");
+  assert.equal(started.facilitation, true);
+  const replied = await api.run(`${route}/${started.id}/answers`, { questionId: started.question!.id, answers: { "Срок проверки?": "Месяц" } }, "answer-op");
+  assert.equal(replied.id, started.id);
+  await api.run(`${route}/${started.id}`);
+  assert.equal(calls[0].body!.workflow, "facilitated");
+  assert.equal(calls[1].body!.stageId, "facilitation");
+  assert.equal(calls[2].body!.questionId, "exact-fork");
+  assert.equal(calls[3].body, undefined);
+  assert.deepEqual(calls.map(c => c.url.replace("http://fixture.invalid/api/v2/", "")), ["projects", route, `${route}/${started.id}/answers`, `${route}/${started.id}`]);
+});
+test("facilitated role.finished preserves unknown outcome rather than claiming success", () => {
+  const event = { id: "finish-1", roleId: "analyst", type: "role.finished", at: "2026-12-17T10:00:00Z" };
+  assert.deepEqual(parseRun({ ...base(), roleEvents: [event] }).roleEvents, [event]);
+});
 test("19: role activity requires validated events, not a selected team or prompt", () => {
   assert.equal(parseRun(base()).roleEvents, undefined);
   const event = { id: "event1", roleId: "analyst", type: "role.started", at: "2026-10-16T00:00:00Z" };

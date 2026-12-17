@@ -47,6 +47,8 @@ export const QUESTIONS = [
 ];
 export type OutputFormat = "md" | "docx";
 export type Stage = { id: string; title: string; goal: string };
+export const FACILITATION_STAGE = "facilitation";
+export type FacilitatorPlan = { summary: string; unknowns: string[]; stages: Stage[] };
 export type InputFile = {
   id: string;
   name: string;
@@ -106,12 +108,37 @@ export type Run = {
   progress?: { stage: "interrupted" | "recovering" | "working"; attempt?: number; context_restored?: boolean };
   parentRunId?: string;
   sourceArtifactId?: string;
+  facilitation?: true;
+  facilitatorPlan?: FacilitatorPlan;
   messages: Message[];
   artifacts: Artifact[];
   roleEvents?: RoleEvent[];
   usage?: Usage;
 };
-export type RoleEvent = { id: string; roleId: string; type: "role.started" | "role.completed" | "role.failed"; at: string };
+export type RoleEvent = { id: string; roleId: string; type: "role.started" | "role.completed" | "role.finished" | "role.failed"; at: string };
+const PUBLIC_ROLE_NAMES: Record<string, string> = {
+  architect: "Архитектор",
+  cto: "Технический директор",
+  dev: "Разработчик",
+  facilitator: "Фасилитатор",
+  keeper: "Хранитель знаний",
+  test: "Тестировщик",
+};
+export function roleName(roleId: string): string {
+  return Object.hasOwn(PUBLIC_ROLE_NAMES, roleId) ? PUBLIC_ROLE_NAMES[roleId] : ROLES.find(role => role.id === roleId)?.name || roleId;
+}
+export function roleEventLabel(type: RoleEvent["type"]): string {
+  return {
+    "role.started": "работа начата",
+    "role.completed": "работа завершена",
+    "role.failed": "ошибка при выполнении",
+    "role.finished": "Работа роли завершилась · исход не сообщён",
+  }[type];
+}
+export function latestRoleEvents(run?: Run): RoleEvent[] {
+  // The snapshot's event order is authoritative; timestamps need not be monotonic.
+  return [...new Map((run?.roleEvents || []).map(event => [event.roleId, event])).values()];
+}
 export type QuestionGroup = { id: string; questions: {
   text: string; header: string | null;
   options: { label: string; description: string | null }[];
@@ -144,6 +171,10 @@ export type Project = {
   updatedAt: string;
   step: number;
   serverId?: string;
+  workflow?: "facilitated";
+  acceptedFacilitationRunId?: string;
+  /** Original stage wording is frozen for the server's brief comparison. */
+  preparationStages?: Stage[];
   run?: Run;
   runs?: Run[];
   approvals?: Record<string, Approval>;
@@ -282,6 +313,18 @@ export function approved(p: Project, a: Artifact): boolean {
   const exported = a.exports?.find(e => e.id === receipt.exportId);
   return Boolean(exported?.status === "ready" && exported.formatVerified && receipt.outputFormat === exported.requestedFormat && receipt.sha256 === exported.file?.sha256);
 }
+export function parseFacilitatorPlan(v: unknown): FacilitatorPlan {
+  const text = (value: unknown, max: number) => nonempty(value) && value.length <= max &&
+    !/CORETEAMS_(PLAN|QUESTION)/.test(value);
+  if (!obj(v) || !text(v.summary, 4000) || !Array.isArray(v.unknowns) || v.unknowns.length > 32 ||
+      v.unknowns.some(item => !text(item, 1000)) || !Array.isArray(v.stages) ||
+      v.stages.length < 1 || v.stages.length > MAX_PLAN_STAGES ||
+      v.stages.some(s => !obj(s) || !nonempty(s.id) || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(s.id) ||
+        s.id === FACILITATION_STAGE || !text(s.title, 200) || !text(s.goal, 1000)) ||
+      new Set(v.stages.map(s => s.id)).size !== v.stages.length)
+    throw new Error("Сервис не подтвердил корректный план фасилитатора");
+  return { summary: v.summary as string, unknowns: [...v.unknowns], stages: copyStages(v.stages) };
+}
 export function parseRun(v: unknown): Run {
   if (
     !obj(v) ||
@@ -297,10 +340,18 @@ export function parseRun(v: unknown): Run {
     !Array.isArray(v.artifacts)
   )
     throw new Error("Несовместимый ответ сервиса");
+  if ((v.facilitation !== undefined && v.facilitation !== true) ||
+      (v.facilitation === true && v.stageId !== FACILITATION_STAGE) ||
+      (v.facilitatorPlan !== undefined && (v.facilitation !== true || v.status !== "completed")))
+    throw new Error("Некорректный запуск подготовки");
+  const facilitatorPlan = v.facilitation === true && v.status === "completed"
+    ? parseFacilitatorPlan(v.facilitatorPlan) : undefined;
+  if (v.facilitation === true && v.artifacts.length)
+    throw new Error("Подготовка не является результатом исполнения");
   const replacingQuestion = obj(v.progress) && ["interrupted", "recovering"].includes(String(v.progress.stage));
   const question = isWaiting(v as Run) && !(replacingQuestion && v.question == null) ? parseQuestion(v.question) : undefined;
   if (v.roleEvents !== undefined && (!Array.isArray(v.roleEvents) || v.roleEvents.some(e =>
-    !obj(e) || !nonempty(e.id) || !nonempty(e.roleId) || !["role.started", "role.completed", "role.failed"].includes(String(e.type)) ||
+    !obj(e) || !nonempty(e.id) || !nonempty(e.roleId) || !["role.started", "role.completed", "role.finished", "role.failed"].includes(String(e.type)) ||
     !str(e.at) || !Number.isFinite(Date.parse(e.at))) || new Set(v.roleEvents.map((e: unknown) => obj(e) ? e.id : undefined)).size !== v.roleEvents.length))
     throw new Error("Некорректные события исполнения ролей");
   if (v.progress !== undefined && (!obj(v.progress) || !["interrupted", "recovering", "working"].includes(String(v.progress.stage)) ||
@@ -404,6 +455,8 @@ export function parseRun(v: unknown): Run {
     ...(v.retryCount ? { retryCount: v.retryCount as number } : {}),
     status: v.status as Run["status"],
     stageId: v.stageId,
+    ...(v.facilitation === true ? { facilitation: true as const } : {}),
+    ...(facilitatorPlan ? { facilitatorPlan } : {}),
     outputFormat: (v.outputFormat as OutputFormat | undefined) ?? "md",
     ...(question ? { question } : {}),
     ...(v.progress ? { progress: v.progress as Run["progress"] } : {}),
@@ -436,13 +489,19 @@ export function mergeRun(p: Project, run: Run): Project {
     if (existing && JSON.stringify(existing) !== JSON.stringify(m)) throw new Error("Изменено сообщение прежнего запуска");
   }
   if (
-    !p.stages.some((s) => s.id === run.stageId) ||
+    (!(run.facilitation === true && run.stageId === FACILITATION_STAGE && p.workflow === "facilitated") &&
+      !p.stages.some((s) => s.id === run.stageId)) ||
     run.artifacts.some((a) => !p.stages.some((s) => s.id === a.stageId))
   )
     throw new Error("Сервис вернул неизвестный этап");
   if (p.run && p.run.id !== run.id)
     throw new Error("Ответ относится к другому запуску");
-  if (run.outputFormat !== p.outputFormat)
+  if (run.facilitation && p.workflow !== "facilitated") throw new Error("Подготовка не включена для проекта");
+  if (p.run && run.facilitation !== p.run.facilitation) throw new Error("Изменился тип запуска");
+  if (run.facilitatorPlan && (run.facilitatorPlan.stages.length !== p.stages.length ||
+      run.facilitatorPlan.stages.some((s, i) => s.id !== p.stages[i].id)))
+    throw new Error("План изменил согласованные ID этапов");
+  if (run.outputFormat !== (run.facilitation ? "md" : p.outputFormat))
     throw new Error("Сервис изменил формат результата");
   if (p.run && run.revision < p.run.revision) return p;
   const confirmationCorrection = confirmationPending(p.run) && run.revision > p.run!.revision &&
@@ -495,6 +554,7 @@ export function mergeRun(p: Project, run: Run): Project {
       run.retryCount !== p.run!.retryCount || JSON.stringify([...artifacts.values()]) !== JSON.stringify(p.run!.artifacts) ||
       JSON.stringify([...messages.values()]) !== JSON.stringify(p.run!.messages) ||
       run.stageId !== p.run!.stageId || JSON.stringify(run.usage) !== JSON.stringify(p.run!.usage) ||
+      JSON.stringify(run.facilitatorPlan) !== JSON.stringify(p.run!.facilitatorPlan) ||
       JSON.stringify(run.progress) !== JSON.stringify(p.run!.progress) ||
       JSON.stringify([...roleEvents.values()]) !== JSON.stringify(p.run!.roleEvents || []) ||
       run.parentRunId !== p.run!.parentRunId || run.sourceArtifactId !== p.run!.sourceArtifactId))
@@ -509,6 +569,39 @@ export function mergeRun(p: Project, run: Run): Project {
     },
     updatedAt: new Date().toISOString(),
   };
+}
+export function restartFacilitation(p: Project): Project {
+  const run = p.run;
+  if (p.workflow !== "facilitated" || !run?.facilitation ||
+      !["completed", "failed"].includes(run.status) || p.pending ||
+      projectRuns(p).some(r => !r.facilitation))
+    throw new Error("Уточнение доступно только после завершения подготовки, до исполнения");
+  return { ...p, runs: projectRuns(p), run: undefined, step: 0,
+    stages: copyStages(p.preparationStages || p.stages), preparationStages: undefined,
+    acceptedFacilitationRunId: undefined, answerDraft: undefined, draftMessage: "" };
+}
+export function acceptFacilitatorPlan(p: Project): Project {
+  const run = p.run;
+  if (p.workflow !== "facilitated" || !run?.facilitation || run.status !== "completed" ||
+      !run.facilitatorPlan || p.pending) throw new Error("Сначала дождитесь готового плана фасилитатора");
+  return { ...p, acceptedFacilitationRunId: run.id,
+    preparationStages: p.preparationStages || copyStages(p.stages), stages: copyStages(run.facilitatorPlan.stages) };
+}
+export function executionPayload(p: Project) {
+  const run = p.run;
+  if (p.workflow !== "facilitated" || !run?.facilitation || run.status !== "completed" ||
+      !run.facilitatorPlan || p.acceptedFacilitationRunId !== run.id || p.pending || !p.team.length)
+    throw new Error("Исполнение требует принятого плана и выбранной команды");
+  return { ...projectPayload(p), stageId: run.facilitatorPlan.stages[0].id,
+    facilitationRunId: run.id, files: p.files };
+}
+export function mergeExecution(p: Project, run: Run, facilitationRunId: string): Project {
+  if (!p.run?.facilitation || p.run.id !== facilitationRunId ||
+      p.acceptedFacilitationRunId !== facilitationRunId || p.run.status !== "completed" ||
+      run.facilitation || run.id === facilitationRunId || projectRuns(p).some(r => r.id === run.id) ||
+      run.stageId !== p.run.facilitatorPlan?.stages[0].id || run.parentRunId || run.sourceArtifactId)
+    throw new Error("Сервис не подтвердил переход от подготовки к работе");
+  return mergeRun({ ...p, runs: projectRuns(p), run: undefined }, run);
 }
 export function mergeRework(p: Project, run: Run, parentRunId: string, sourceArtifactId: string): Project {
   const parent = p.run;
@@ -602,6 +695,13 @@ export function readProjects(value: string | null): Project[] {
           Object.values(v.answerDraft.answers).some(a => !obj(a) || !Array.isArray(a.selected) || !a.selected.every(str) || !str(a.custom)))))
     )
       throw new Error("Некорректный черновик ответа");
+    if (v.workflow !== undefined && v.workflow !== "facilitated") throw new Error("Неизвестный путь проекта");
+    if (v.acceptedFacilitationRunId !== undefined && !nonempty(v.acceptedFacilitationRunId))
+      throw new Error("Некорректное принятие плана");
+    if (v.preparationStages !== undefined && (!Array.isArray(v.preparationStages) ||
+        v.preparationStages.length !== v.stages.length || v.preparationStages.some((s, i) =>
+          !obj(s) || s.id !== (v.stages as Stage[])[i].id || !nonempty(s.title) || !nonempty(s.goal))))
+      throw new Error("Некорректные исходные этапы");
     const p = v as Project;
     p.outputFormat = outputFormat(v.outputFormat) ? v.outputFormat : "md";
     const migrateRun = (r: unknown): Run => {
@@ -620,6 +720,13 @@ export function readProjects(value: string | null): Project[] {
     for (let i = 0; i < (p.runs?.length || 0); i++)
       mergeRun({ ...p, runs: p.runs!.slice(0, i), run: undefined }, p.runs![i]);
     if (p.run) mergeRun(p, p.run);
+    if (p.acceptedFacilitationRunId) {
+      const preparation = projectRuns(p).find(r => r.id === p.acceptedFacilitationRunId);
+      if (p.workflow !== "facilitated" || !preparation?.facilitation || preparation.status !== "completed" ||
+          !preparation.facilitatorPlan || !p.preparationStages ||
+          JSON.stringify(p.stages) !== JSON.stringify(preparation.facilitatorPlan.stages))
+        throw new Error("Принятый план не соответствует подготовке");
+    }
     if (data.version === 2 && p.pending) p.pending = { ...p.pending, legacy: true };
     if (p.approvals !== undefined) {
       if (!obj(p.approvals)) throw new Error("Некорректные подтверждения одобрения");
@@ -638,6 +745,7 @@ export function projectPayload(p: Project) {
     throw new Error(`В плане должно быть от 1 до ${MAX_PLAN_STAGES} этапов. Измените план перед запуском.`);
   return {
     clientProjectId: p.id,
+    ...(p.workflow ? { workflow: p.workflow } : {}),
     title: p.title,
     goal: p.goal,
     context: p.context,
@@ -648,7 +756,7 @@ export function projectPayload(p: Project) {
     team: p.team,
     teamNote: p.teamNote,
     outputFormat: p.outputFormat,
-    stages: p.stages,
+    stages: p.preparationStages || p.stages,
   };
 }
 export function exampleProject(): Project {
