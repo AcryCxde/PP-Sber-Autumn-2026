@@ -190,6 +190,42 @@ def test_noncanonical_files_cannot_be_converted(tmp_path, claude):
         assert response.status_code == 409 and response.json()["code"] == "source_not_markdown"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["nt", "posix"])
+@pytest.mark.parametrize("system_root", [r"C:\Windows", None])
+async def test_docx_child_environment_preserves_only_windows_system_root(monkeypatch, platform, system_root):
+    from backend import product_exports as exports
+    from backend.config import Settings
+    from backend.product import ProductError
+
+    parent_env = {
+        "PATH": "/untrusted/bin",
+        "NODE_OPTIONS": "--import=untrusted.mjs",
+        "NODE_PATH": "/untrusted/modules",
+        "PROVIDER_API_KEY": "must-not-be-forwarded",
+    }
+    if system_root is not None:
+        parent_env["SystemRoot"] = system_root
+    monkeypatch.setattr(exports, "os", SimpleNamespace(name=platform, environ=parent_env))
+    monkeypatch.setattr(exports, "docx_available", lambda settings: True)
+    spawn = AsyncMock(side_effect=OSError("stop at process boundary"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    settings = Settings()
+
+    with pytest.raises(ProductError) as failed:
+        await exports.generate_docx(b"source", "title", settings, asyncio.Semaphore(1))
+    assert failed.value.code == "output_format_unavailable"
+    expected = {
+        "PATH": "/usr/bin:/bin",
+        "CTRUNNER_DOCX_MAX_SOURCE_BYTES": str(settings.runner_docx_max_source_bytes),
+        "CTRUNNER_DOCX_MAX_OUTPUT_BYTES": str(settings.runner_docx_max_output_bytes),
+    }
+    if platform == "nt" and system_root is not None:
+        expected["SystemRoot"] = system_root
+    assert spawn.await_count == 1
+    assert spawn.await_args.kwargs["env"] == expected
+
+
 def test_docx_uses_actual_pinned_generator_and_source_receipt(tmp_path, claude):
     app = make_app(tmp_path)
     with TestClient(app) as client:

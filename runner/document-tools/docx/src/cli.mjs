@@ -47,9 +47,13 @@ try {
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   const temporary = path.join(path.dirname(outputPath), `.${path.basename(outputPath)}.${randomUUID()}.tmp`);
   try {
-    fs.writeFileSync(temporary, data, { flag: 'wx', mode: 0o600 });
-    const descriptor = fs.openSync(temporary, 'r');
-    try { fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+    const descriptor = fs.openSync(temporary, 'wx', 0o600);
+    try {
+      fs.writeFileSync(descriptor, data);
+      fs.fsyncSync(descriptor);
+    } finally {
+      fs.closeSync(descriptor);
+    }
     fs.renameSync(temporary, outputPath);
   } finally {
     try { fs.rmSync(temporary, { force: true }); } catch { /* best effort cleanup */ }

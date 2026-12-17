@@ -150,6 +150,8 @@ async def _generate_docx(data: bytes, title: str, settings: Settings) -> bytes:
             "CTRUNNER_DOCX_MAX_SOURCE_BYTES": str(settings.runner_docx_max_source_bytes),
             "CTRUNNER_DOCX_MAX_OUTPUT_BYTES": str(settings.runner_docx_max_output_bytes),
         }
+        if os.name == "nt" and "SystemRoot" in os.environ:
+            env["SystemRoot"] = os.environ["SystemRoot"]
         with tempfile.TemporaryFile() as receipt:
             try:
                 process = await asyncio.create_subprocess_exec(
