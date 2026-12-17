@@ -10,7 +10,7 @@ function formatSize(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} МБ` : `${Math.max(1, Math.round(bytes / 1024))} КБ`;
 }
 
-/** Загрузка материалов: файлы уходят на сервер и попадают к Claude в папку materials/. */
+/** Загрузка материалов: файлы уходят на сервер и попадают в папку materials/. */
 export function Upload({ project, onProject }: { project: Project; onProject: (project: Project) => void }) {
   const { toast } = useShell();
   const [files, setFiles] = useState(project.files);
@@ -79,7 +79,7 @@ export function Upload({ project, onProject }: { project: Project; onProject: (p
           <p className="helper">Файлов пока нет. Можно продолжить с описанием.</p>
         )}
       </div>
-      <p className="helper">PDF, документы, презентации, таблицы, изображения — до 5 МБ каждый, до 20 файлов.<br />Claude прочитает их перед работой над каждым этапом.</p>
+      <p className="helper">PDF, документы, презентации, таблицы, изображения — до 5 МБ каждый, до 20 файлов.<br />Ассистент прочитает их перед работой над каждым этапом.</p>
     </div>
   );
 }

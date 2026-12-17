@@ -11,7 +11,7 @@ from sqlalchemy import select
 from backend import main
 from backend.db import Database
 from backend.models import ProjectRun, Run
-from backend.product import CLI_QUESTION_MARKER
+from backend.product import CLI_QUESTION_MARKER, parse_cli_question
 from backend.tests.auth_helpers import sign_in
 from backend.tests.test_history_api import FakeProcess, claude_lines, make_app, write_tool_events
 from backend.tests.test_product_api import plan, post, wait_run
@@ -190,3 +190,17 @@ def test_implementer_question_survives_restart(tmp_path, monkeypatch):
         done = wait_run(client, pid, rid)
         assert done["status"] == "completed"
         assert [message["text"] for message in done["messages"]].count("Нет") == 1
+
+
+@pytest.mark.parametrize("multi", [True, False])
+def test_cli_choice_frame(multi):
+    data = {"question": ASK, "options": ["Email", "Chat"], "multiSelect": multi}
+    assert parse_cli_question(CLI_QUESTION_MARKER + " " + json.dumps(data)) == {
+        "text": ASK, "options": [{"label": "Email"}, {"label": "Chat"}], "multi_select": multi,
+    }
+
+
+@pytest.mark.parametrize("options", [[], ["A"], ["A", " a "], ["A", 1], ["A", "B\nC"], ["A", "B?"]])
+def test_invalid_cli_choices(options):
+    data = {"question": ASK, "options": options}
+    assert parse_cli_question(CLI_QUESTION_MARKER + " " + json.dumps(data)) is None

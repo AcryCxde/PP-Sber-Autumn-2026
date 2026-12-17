@@ -40,7 +40,7 @@ function AuthScreen({
   return (
     <div className="auth-shell">
       <form className="auth-card" onSubmit={(event) => void submit(event)}>
-        <div className="eyebrow">Claude Web</div>
+        <div className="eyebrow">CoreTeams</div>
         <h1>{isLogin ? 'Вход' : 'Регистрация'}</h1>
         {notice && <div className="auth-notice">{notice}</div>}
 
