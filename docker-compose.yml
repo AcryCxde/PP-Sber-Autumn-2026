@@ -74,6 +74,8 @@ services:
       RUNNER_NETWORK: coreteams
       RUNNER_GATEWAY_URL: ws://backend:8000/v1/runner
       RUNNER_CONTEXT_DIR: /context
+      # Генерация проверенного DOCX в runner; включается явно после развёртывания нового образа.
+      RUNNER_DOCX_EXPORT_ENABLED: ${RUNNER_DOCX_EXPORT_ENABLED:-false}
       # Простой, после которого контейнер удаляется (тома сессии остаются).
       RUNNER_IDLE_TIMEOUT_SECONDS: ${RUNNER_IDLE_TIMEOUT_SECONDS:-600}
       # Срок хранения томов с последней активности; 0 — хранить всегда. По умолчанию 30 дней.
