@@ -1,8 +1,11 @@
 # Автоматическое обновление стенда
 
-Merge в `master` запускает CI, публикацию проверенных образов и отдельный Deploy.
-Повтор: GitHub → Actions → Deploy → Run workflow → master. Одинаково с любого устройства;
-SSH, локальный Docker, ввод SHA, SQL и изменение серверных approvals не нужны.
+При включённом auto Deploy merge в `master` запускает CI, публикацию проверенных образов
+и отдельный Deploy. Слияние исходников при отключённом Deploy **не означает активацию**
+контроллера или разрешение application rollout; gates обновления описаны ниже.
+Штатный повтор после разрешения активации: GitHub → Actions → Deploy → Run workflow → master.
+Одинаково с любого устройства; SSH, локальный Docker, ввод SHA, SQL и изменение серверных
+approvals не нужны.
 
 Контроллер устанавливается один раз в `/opt/coreteams-deploy/controller`. Workflow передаёт
 только release JSON. Сервер независимо проверяет GitHub provenance и digest, сериализует
@@ -96,12 +99,14 @@ private smoke, до открытия трафика. Повтор одного r
 Контроллер вызывает стабильный CLI; имена таблиц, ORM и новые revisions остаются
 в коде приложения. Для добавления этой модели серверные файлы не меняются.
 
-Изолированная серверная приёмка выполнена на отдельном namespace и копии данных:
-три сгенерированные revisions, 120001 строка с ненулевой sequence, сбои до DDL,
-после COMMIT и при старте backend, продолжение после backup/COMMIT, same-SHA retry.
-Результат сохранён в `/var/lib/coreteams-deploy/acceptance/evidence.json`;
-workloads и plaintext-копии после проверки удалены. Эту проверку контроллера
-дополняют реальные merge → CI → Deploy: GitHub provenance не подменяется тестовым API.
+Исторический результат `/var/lib/coreteams-deploy/acceptance/evidence.json` описывает
+три revisions, 120001 строку с ненулевой sequence, сбои/восстановление и same-SHA retry.
+Это **не доказательство новой приёмки**: `tools/cicd/acceptance_controller.py` повторно
+использует существующие config/evidence и пропускает записанные cases; старый snapshot
+не проверяет новый prefetch-контракт. Bootstrap также копирует production credentials
+и читает production DB. Не запускать этот сценарий как свежую изолированную приёмку.
+Требования к новой проверке — ниже; реальные merge → CI → Deploy отдельно проверяют
+GitHub provenance, которую тестовый API не доказывает.
 
 
 ## Диагностика и Deploy №20
@@ -128,36 +133,90 @@ Submit сообщает общий отказ; конкретный preflight de
 
 **Merge/application Deploy не обновляет `/opt/coreteams-deploy/controller`.** Не запускать
 `install_controller.py` повторно: bootstrap намеренно отказывается перезаписывать config.
-Этот patch выполнен только локально; production acceptance нового prefetch ещё не выполнена.
+Этот patch выполнен только локально; свежая серверная приёмка нового prefetch ещё не выполнена.
+Ниже — план, не выполненные действия. Выкладка package не включает production активацию.
+Перед любым действием оператор заново проверяет state/current, health, admissions и jobs:
+даже terminal `failed` при всех Ready и отсутствии runs не доказывает quiesce.
 
-Перед merge согласовать с оператором окно и порядок: при включённом auto Deploy merge
-сразу может запустить **старый** controller. До merge оператор отдельно согласует временное
-отключение/блокировку auto Deploy и drain queued workflow runs; одной отмены SSH недостаточно.
-Не менять flags/сервер в рамках локального исправления. Затем после review/CI:
+### Gate 1: слияние исходников без Deploy
 
-1. Подтвердить отсутствие active systemd/deploy операции и взять тот же server lock.
-   Active state сначала reconcile старой reviewed версией; не редактировать/удалять state,
-   request, backup или credentials для разблокировки.
-2. Сохранить rollback-копию установленного reviewed tools package и systemd unit.
-   Доставить отдельно проверенный controller package из утверждённого commit, не исполняя
-   installer/candidate artifact; переключить root-owned package атомарно вне active операции.
-   Проверить dependencies (существующие kubectl/k3s crictl): skopeo/Docker/authfile не нужны.
-3. Обновить существующий unit `TimeoutStartSec=10800` и выполнить daemon-reload, **без restart
-   активного deploy**. Это outer service budget 3ч для backup/recovery. Submit ждёт не более
-   6600с (110мин), workflow — 120мин; по истечении submit отключает только waiter,
-   systemd продолжает recovery. Не считать timeout доказательством отказа операции.
-4. RBAC не расширяется: уже имеющиеся namespace-scoped Pod get/list/create/delete и
-   NetworkPolicy get/create/delete достаточны; `watch` для NetworkPolicy не нужен:
-   cleanup использует `delete --wait=false` и bounded GET `--ignore-not-found` до отсутствия
-   policy. Ошибки API/авторизации не трактуются как NotFound. Чтение Secret/доступ Nodes/
-   cluster-admin не добавляются.
-   CRI — существующий локальный root runtime, проверенный по Pod UID, не Kubernetes Nodes API.
-5. В отдельном namespace проверить cold pull >360с, отсутствие candidate exec, auth failure,
-   точные CRI references, ошибку preflight без downtime, cleanup/disconnect/retry/rollback.
-   Kubelet image GC не отключается: cache повторно проверяется после prefetch/cleanup и перед
-   closing; он не является долгоживущей гарантией наличия bytes. Cache miss во время Job fail closed.
-   Прежние source images заняты работающими production containers во время предзагрузки,
-   `rmi`/prune/удаление runtime images не выполняются. Свободный disk/RAM проверяются повторно.
-6. Только после этой приёмки отдельно разрешить auto Deploy/manual retry и наблюдать journal,
-   exact source/current images и публичный smoke. При проблеме откатить **controller package/unit**
-   отдельно от application/data rollback, не копировать stale state поверх текущего.
+До merge оператор отдельно согласует окно, отключает auto Deploy (`CICD_DEPLOY_ENABLED=false`)
+и блокирует manual/retry admissions; уже queued/running workflows и **уже допущенные SSH submits**, включая ожидающие
+lock, должны быть drained. Отмена workflow/обрыв SSH не останавливают systemd и сами по себе
+не доказывают drain. Нужен также независимый серверный admission gate на новые submits и
+запуски service; одного GitHub flag или удержания одного lock недостаточно.
+
+Установленный `Type=oneshot` unit enabled на boot: его ExecStart вызывает `--execute` и
+читает сохранённый `request.json` **без новой submit/provenance-проверки**. Gate должен
+исключать и этот путь, включая boot/внешний start, а не только SSH. Не использовать
+`systemctl start/restart` или ручной production `--execute` для обновления/проверки установки.
+Конкретный безопасный способ gate согласует оператор; не убивать активный service,
+не очищать request/state/locks и не перезагружать узел для «разблокировки».
+При закрытом gate source merge после review/CI допустим отдельно от активации.
+
+### Gate 2: замена установленного package при quiesce
+
+1. Дождаться завершения допущенных submits и systemd операции. Подтвердить отсутствие
+   active **и pending systemd job**, не только running workflow. Если journal/state в `ACTIVE`,
+   сначала согласованно reconcile закреплённый target **старой reviewed версией** без допуска
+   нового релиза, затем снова закрыть admission и подтвердить quiesce. Не делать это, удерживая
+   locks, которые нужны исполнителю. Terminal `failed` не очищать и не переводить вручную в idle:
+   сверить current/source и Ready/health, сохранив state, request, evidence и backups без изменений.
+2. Удерживать **оба разных** файла lock в `/var/lib/coreteams-deploy/controller`: сначала `submit.lock`,
+   затем `lock` (executor). Не наоборот; не удалять/пересоздавать lock files. После захвата
+   повторно проверить отсутствие active/pending systemd job, submit/execute процессов и `ACTIVE`
+   state. При несовпадении остановить обновление и вернуться к drain/reconcile; locks сами
+   по себе не блокируют прямой start unit. Gate и оба lock удерживать на время замены и проверки.
+3. До замены сохранить отдельную root-owned rollback-копию **установленного reviewed tools
+   package**, unit и его drop-ins/используемых launchers; записать их точные SHA256 и commit,
+   если известен. Сохранить также точный hash нового reviewed package из утверждённого commit;
+   сверить доставленные bytes с review/CI. Backups не перезаписывать новым package и не удалять
+   после swap. Config, credentials, request/state и application backups не подменять.
+4. Под quiesce атомарно переключить root-owned package, без in-place копирования поверх
+   исполняемых файлов; проверить hash, ownership, import/dependencies без вызова production
+   entrypoint. Существующих kubectl/k3s crictl достаточно; skopeo/Docker/authfile не нужны.
+   Обновить unit `TimeoutStartSec=10800`; из service-команд для применения — только
+   `systemctl daemon-reload`, **без start/restart**. Проверить effective unit и отсутствие jobs.
+   Outer budget — 3ч для backup/recovery; submit budget 6600с (110мин) начинается **после
+   захвата `submit.lock`**, ожидание flock в него не входит; workflow — 120мин. Timeout/обрыв
+   waiter не доказывает остановку или отказ: systemd может продолжать recovery.
+5. RBAC не расширять: существующих namespace-scoped Pod get/list/create/delete и
+   NetworkPolicy get/create/delete достаточно; `watch` для NetworkPolicy не нужен.
+   Cleanup: `delete --wait=false`, bounded GET `--ignore-not-found` до отсутствия policy;
+   API/auth ошибки — не NotFound. Secret read, Nodes API и cluster-admin не добавляются.
+   CRI — существующий локальный root runtime, проверенный по Pod UID.
+
+### Gate 3: свежая приёмка, затем отдельное разрешение rollout
+
+- Использовать новый уникальный namespace, новый пустой root/evidence и собственные fixtures
+  (DB/data/home/S3, source и credentials); **без production mounts, данных и credentials**.
+  Нужны отдельно reviewed процедура/fixture, а не повтор исторического `acceptance_controller`.
+  Изолированная конфигурация не должна ссылаться на production state/request или запускать
+  production service. Для штатного `Host.prefetch` нужны четыре Ready fixture Pod
+  (backend/frontend/db/s3), один node, реальные local CRI Pod UID, source cache и completed init
+  inventory: одиночный dummy pull Pod не проверяет этот контракт. Fixture descriptor не равен
+  verified release. Записать hash package/fixtures, версии runtime, run ID и результаты cases.
+- Отдельно доказать **реальную некэшированную загрузку**: уникальные fixture digest references,
+  отсутствие их в CRI до проверки, затем точные repoDigest/config ID и фактическую загрузку.
+  Отдельно доказать no-exec на специально подготовленном candidate и отрицательную registry
+  auth-проверку на другом отсутствующем digest: cached image не доказывает работу/отказ auth.
+  Проверить preflight failure без downtime, cleanup/disconnect/retry/rollback и init inventory.
+  По возможности отдельно измерить настоящий delayed pull **>360с**, но в бюджете 1800с;
+  короткий pull или mock timeout не доказывают этот case. В отчёте каждому case — фактический
+  результат/evidence либо «не запускался»; непройденный обязательный gate не считать закрытым.
+- Не выполнять `rmi`/image prune/удаление runtime images ради cache miss и не отключать kubelet
+  GC. Cache перепроверяется после prefetch/cleanup и перед closing; miss в Job — fail closed.
+  Production source images остаются заняты running containers; disk/RAM проверить повторно.
+- Только после review/CI, проверенного swap и принятой свежей приёмки оператор **отдельно**
+  разрешает rollout. Снять update locks до обычного submit; открыть admissions лишь для
+  проверенного нового release, без автоматического start при снятии gate. Сохранённый stale
+  request не является разрешением на запуск. Наблюдать journal, current/exact images, Ready
+  и публичный smoke; auto Deploy и boot admission разрешать отдельным решением.
+
+**Rollback:** hash/ownership/import/unit mismatch или провал приёмки до rollout — оставить
+admissions закрытыми и при том же quiesce/порядке locks восстановить точную сохранённую
+reviewed версию package/unit атомарно, сверить hashes, выполнить только daemon-reload.
+Если application operation уже началась/исход неизвестен, package не менять и service не
+останавливать: сначала recovery/reconcile текущей версией и подтверждённое terminal состояние.
+Откат controller не откатывает application/data и не оправдывает замену state старой копией;
+после opening автоматическое восстановление snapshot запрещено из-за риска потери новых записей.
