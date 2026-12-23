@@ -699,6 +699,145 @@ def test_exact_prefetch_never_executes_candidate_or_pulls_runner(image_host):
     assert source["s3"]["spec"]["template"]["spec"]["containers"][0]["image"] == refs["s3"]
 
 
+@pytest.fixture
+def start_error_image_host(image_host, monkeypatch):
+    host = image_host[0]
+    status = {
+        "started": False,
+        "state": {"terminated": {
+            "exitCode": 128, "reason": "StartError",
+            "startedAt": "1970-01-01T00:00:00Z",
+            "finishedAt": "2026-12-23T12:00:00Z",
+            "message": "secret raw message",
+        }},
+        "lastState": {},
+    }
+    original_get = host.get
+    monkeypatch.setattr(host, "get", lambda kind, name=None: (
+        original_get(kind, name) if kind == "pods"
+        else {"status": {"containerStatuses": [status]}}
+    ))
+    return image_host, status
+
+
+@pytest.mark.parametrize("field", ["state", "lastState", "both"])
+@pytest.mark.parametrize("signal", [None, 0])
+@pytest.mark.parametrize("message", [None, "unrelated text"])
+def test_prefetch_accepts_only_preexec_start_error_with_cri_cache(
+        start_error_image_host, field, signal, message):
+    image_host, status = start_error_image_host
+    host, release, source, refs, _, _, _, _ = image_host
+    terminated = status["state"]["terminated"]
+    if signal is not None:
+        terminated["signal"] = signal
+    if message is None:
+        terminated.pop("message")
+    else:
+        terminated["message"] = message
+    if field == "lastState":
+        status["lastState"] = status["state"]
+        status["state"] = {"waiting": {"reason": "CreateContainerError"}}
+    elif field == "both":
+        status["lastState"] = copy.deepcopy(status["state"])
+    assert host.prefetch(release, source, refs["db"]) == "node"
+    host.verify_cached_images()
+    evidence = json.loads((host.directory / "image-backend.json").read_text())
+    assert evidence == {
+        "reference": release.images["backend"].repository + "@" + release.images["backend"].digest,
+        "cri_id": "sha256:" + "f" * 64,
+    }
+
+
+@pytest.mark.parametrize("evidence", ["missing", "wrong-digest", "invalid-config"])
+def test_prefetch_start_error_is_not_cache_evidence(start_error_image_host, monkeypatch, evidence):
+    image_host, _ = start_error_image_host
+    host, release, source, refs, _, _, _, cache = image_host
+    original_apply = host.apply
+    def apply(resource):
+        original_apply(resource)
+        if resource["kind"] == "Pod":
+            reference = resource["spec"]["containers"][0]["image"]
+            if evidence == "missing":
+                cache.pop(reference)
+            elif evidence == "wrong-digest":
+                cache[reference]["repoDigests"] = [refs["backend"]]
+            else:
+                cache[reference]["id"] = "sha256:invalid"
+    monkeypatch.setattr(host, "apply", apply)
+    clock = [0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + 600))
+    with pytest.raises(module.DeploymentFailure) as error:
+        host.prefetch(release, source, refs["db"])
+    assert error.value.details["check"] == "image-backend"
+    assert error.value.details["category"] == ("timeout" if evidence == "missing" else "validation")
+    assert not (host.directory / "image-backend.json").exists()
+    assert "secret" not in str(error.value)
+
+
+@pytest.mark.parametrize("field", ["state", "lastState"])
+@pytest.mark.parametrize("unsafe", [
+    {"running": {}},
+    {"terminated": {}},
+    {"terminated": {"exitCode": 0, "reason": "Completed"}},
+    {"terminated": {"exitCode": 1, "reason": "Error"}},
+    *({"terminated": {"exitCode": 128, "reason": "StartError", **change}} for change in (
+        {},  # A missing timestamp is not proof of no execution.
+        {"startedAt": None},
+        {"startedAt": 0},
+        {"startedAt": "unknown"},
+        {"startedAt": "0001-01-01T00:00:00Z"},
+        {"startedAt": "2026-12-23T12:00:00Z"},
+        {"startedAt": "1970-01-01T00:00:00Z", "exitCode": "128"},
+        {"startedAt": "1970-01-01T00:00:00Z", "exitCode": 127},
+        {"startedAt": "1970-01-01T00:00:00Z", "reason": "Error"},
+        {"startedAt": "1970-01-01T00:00:00Z", "signal": 9},
+        {"startedAt": "1970-01-01T00:00:00Z", "signal": "0"},
+        {"startedAt": "1970-01-01T00:00:00Z", "signal": False},
+        {"startedAt": "1970-01-01T00:00:00Z", "signal": None},
+    )),
+])
+def test_prefetch_rejects_execution_or_ambiguous_state(start_error_image_host, field, unsafe):
+    image_host, status = start_error_image_host
+    host, release, source, refs, _, _, _, _ = image_host
+    status[field] = copy.deepcopy(unsafe)
+    if field == "lastState":
+        status["state"] = {"waiting": {"reason": "CreateContainerError"}}
+    # Even a plausible free-form error cannot override structured evidence.
+    if "terminated" in status[field]:
+        status[field]["terminated"]["message"] = "exec /coreteams-no-exec/never: no such file or directory"
+    with pytest.raises(module.DeploymentFailure) as error:
+        host.prefetch(release, source, refs["db"])
+    assert error.value.details["check"] == "image-backend"
+    assert not (host.directory / "image-backend.json").exists()
+    assert "secret" not in str(error.value)
+
+
+@pytest.mark.parametrize("started", [True, 1, 0, "false", None])
+def test_prefetch_rejects_started_or_ill_typed_flag(start_error_image_host, started):
+    image_host, status = start_error_image_host
+    host, release, source, refs, _, _, _, _ = image_host
+    status["started"] = started
+    with pytest.raises(module.DeploymentFailure):
+        host.prefetch(release, source, refs["db"])
+    assert not (host.directory / "image-backend.json").exists()
+
+
+def test_prefetch_checks_all_container_statuses(start_error_image_host, monkeypatch):
+    image_host, status = start_error_image_host
+    host, release, source, refs, _, _, _, _ = image_host
+    original_get = host.get
+    def get(kind, name=None):
+        pod = original_get(kind, name)
+        if kind == "pod":
+            pod["status"]["containerStatuses"].append({"lastState": {"running": {}}})
+        return pod
+    monkeypatch.setattr(host, "get", get)
+    with pytest.raises(module.DeploymentFailure):
+        host.prefetch(release, source, refs["db"])
+    assert not (host.directory / "image-backend.json").exists()
+
+
 def test_prefetch_pull_failure_is_not_create_error_success(image_host):
     host, release, source, refs, _, _, waiting, _ = image_host
     waiting["reason"] = "ErrImagePull"
