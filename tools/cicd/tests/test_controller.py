@@ -25,7 +25,13 @@ def system(tmp_path, monkeypatch):
     source = manifest()
     source["sha"] = "0" * 39 + "1"
     target = Release.parse(json.dumps(manifest()))
-    record = {"events": [], "fail": None}
+    record = {
+        "events": [], "fail": None,
+        "source": {
+            name: {"spec": {"template": {"spec": {"containers": [{"image": name + ":old"}]}}}}
+            for name in ("db", "s3", "backend", "frontend")
+        },
+    }
 
     class Backup:
         def __init__(self, config):
@@ -57,13 +63,12 @@ def system(tmp_path, monkeypatch):
                 raise RuntimeError("injected " + name)
 
         def source(self):
-            return {
-                n: {"spec": {"template": {"spec": {"containers": [{}]}}}}
-                for n in ("db", "s3", "backend", "frontend")
-            }
+            return copy.deepcopy(record["source"])
 
         def prefetch(self, release, source, db_image):
             self.event("prefetch")
+            for name in ("backend", "frontend", "db", "s3"):
+                source[name]["spec"]["template"]["spec"]["containers"][0]["image"] = self.image(name)
             return "node"
 
         def cleanup_prefetch(self):
@@ -379,6 +384,117 @@ def test_preflight_failure_preserves_state_and_traffic(system, phase, failure):
     assert factory().state["phase"] == "succeeded"
 
 
+@pytest.mark.parametrize("phase", ["idle", "failed", "succeeded"])
+@pytest.mark.parametrize("change", ["env", "initContainers", "volumes"])
+def test_source_drift_during_prefetch_preserves_state_and_allows_retry(system, monkeypatch, phase, change):
+    factory, release, record, root = system
+    c = factory()
+    c.save(phase)
+    before = (root / "state.json").read_bytes()
+    original = c.host_class.prefetch
+
+    def prefetch(self, release, source, db_image):
+        node = original(self, release, source, db_image)
+        spec = record["source"]["backend"]["spec"]["template"]["spec"]
+        if change == "env":
+            spec["containers"][0]["env"] = [{"name": "OPERATOR", "value": "private-value"}]
+        else:
+            spec[change] = [{"name": "operator-change"}]
+        return node
+
+    monkeypatch.setattr(c.host_class, "prefetch", prefetch)
+    with pytest.raises(module.DeploymentFailure) as failure:
+        c.deploy(release, API())
+    assert failure.value.details == {"stage": "preflight", "check": "post-pull-source", "category": "validation"}
+    assert "private-value" not in str(failure.value)
+    assert (root / "state.json").read_bytes() == before
+    assert not {"close", "stop", "backup", "restore", "source"} & set(record["events"])
+    monkeypatch.setattr(c.host_class, "prefetch", original)
+    factory().deploy(release, API())
+    state = factory().state
+    assert state["phase"] == "succeeded"
+    assert state["raw_source"] == record["source"]
+
+
+def test_raw_source_is_not_the_pinned_recovery_snapshot(system):
+    factory, release, record, _ = system
+    factory().deploy(release, API())
+    state = factory().state
+    assert state["phase"] == "succeeded"
+    assert state["raw_source"] == record["source"]
+    for name in ("backend", "frontend", "db", "s3"):
+        raw = state["raw_source"][name]["spec"]["template"]["spec"]["containers"][0]
+        pinned = state["source"][name]["spec"]["template"]["spec"]["containers"][0]
+        assert raw["image"] == name + ":old"
+        assert pinned["image"] == name + "@sha256:" + "c" * 64
+
+
+def test_recovered_preparing_compares_original_tags_not_pins(system, monkeypatch):
+    factory, release, record, _ = system
+    c = factory()
+    monkeypatch.setattr(c, "execute", lambda release: None)
+    c.deploy(release, API())
+    assert c.state["phase"] == "preparing"
+    assert c.state["source"] != c.state["raw_source"]
+    record["events"].clear()
+    factory().deploy(release, API())
+    assert factory().state["phase"] == "succeeded"
+    assert "prefetch" not in record["events"]  # Resume, not a new admission.
+    assert "close" in record["events"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("node", [None, "node"])
+def test_preparing_source_failure_never_rolls_back_and_retries(system, legacy, node):
+    factory, release, record, root = system
+    c = factory()
+    directory = root / "1"
+    directory.mkdir()
+    raw_source = copy.deepcopy(record["source"])
+    fields = {} if legacy else {"raw_source": raw_source}
+    c.save("preparing", release=release.to_dict(), previous=c.state["current"], node=node,
+           source=raw_source, directory=str(directory), **fields)
+    previous = copy.deepcopy(c.state["previous"])
+    record["source"]["frontend"]["spec"]["template"]["spec"]["volumes"] = [{"name": "operator-change"}]
+    with pytest.raises(module.DeploymentFailure) as failure:
+        factory().execute(release)
+    state = factory().state
+    assert state["phase"] == "failed"
+    assert state["current"] == previous
+    assert state["error_detail"] == failure.value.details
+    assert failure.value.details == {"stage": "preparing", "check": "source", "category": "validation"}
+    assert not {"close", "stop", "backup", "restore", "source"} & set(record["events"])
+    # Recreate interrupted preparing so locked() must reconcile and admit a fresh
+    # attempt in one request, including legacy state with only pinned source.
+    state["phase"] = "preparing"
+    (root / "state.json").write_text(json.dumps(state))
+    factory().deploy(release, API())
+    assert factory().state["phase"] == "succeeded"
+    assert factory().state["raw_source"] == record["source"]
+    assert record["events"].index("prefetch") < record["events"].index("close")
+    assert "restore" not in record["events"] and "source" not in record["events"]
+
+
+def test_preparing_compares_source_after_cache_verification(system, monkeypatch):
+    factory, release, record, _ = system
+    c = factory()
+    calls = [0]
+    original = c.host_class.verify_cached_images
+
+    def verify(self):
+        original(self)
+        calls[0] += 1
+        if calls[0] == 2:  # First check is post-pull, second is preparing.
+            record["source"]["db"]["spec"]["template"]["spec"]["volumes"] = [{"name": "new-data"}]
+
+    monkeypatch.setattr(c.host_class, "verify_cached_images", verify)
+    with pytest.raises(module.DeploymentFailure) as failure:
+        c.deploy(release, API())
+    assert failure.value.details["stage"] == "preparing"
+    assert c.state["phase"] == "failed"
+    assert not {"close", "stop", "backup", "restore", "source"} & set(record["events"])
+
+
 def test_retry_after_rollback_runs_new_prefetch(system):
     factory, release, record, _ = system
     record["fail"] = "upgrade"
@@ -413,6 +529,100 @@ def test_retention_ignores_empty_preflight_attempts(system):
     (root / "1" / "backup.json").write_text("{}")
     c.retention()
     assert (root / "1" / "backup.json").exists()
+
+
+def test_failed_preflight_evidence_has_independent_retention(system):
+    factory, release, record, root = system
+    c = factory()
+    c.config["preflight_retention"] = 2
+    c.config["retention"] = 1
+    archive = root / "1"
+    archive.mkdir()
+    (archive / "backup.json").write_text("{}")
+    record["fail"] = "prefetch"
+    for _ in range(4):
+        with pytest.raises(module.DeploymentFailure):
+            c.deploy(release, API())
+    evidence = list(root.glob("*/preflight.json"))
+    assert len(evidence) == 2
+    assert (archive / "backup.json").exists()
+    assert c.state["phase"] == "idle"
+    assert not {"close", "stop", "backup", "restore"} & set(record["events"])
+
+
+@pytest.mark.parametrize("protected", [
+    "active", "empty", "backup.json", "backup.age", "backup.age.partial", "readback",
+    "unknown.json", "symlink-file", "symlink-directory", "malformed", "nonterminal", "wrong-stage",
+])
+def test_preflight_retention_never_removes_protected_attempts(system, protected):
+    factory, _, _, root = system
+    c = factory()
+    c.config["preflight_retention"] = 1
+    evidence = {"result": "failed", "error": {"stage": "preflight"}}
+    old = root / "1"
+    old.mkdir()
+    marker = old / "preflight.json"
+    marker.write_text(json.dumps(evidence))
+    if protected == "active":
+        c.save("preparing", directory=str(old))
+    elif protected == "empty":
+        marker.unlink()
+    elif protected == "readback":
+        (old / protected).mkdir()
+        (old / protected / "data").write_text("keep")
+    elif protected == "symlink-file":
+        (old / "image-backend.json").symlink_to(marker)
+    elif protected == "symlink-directory":
+        target = root / "outside-attempts"
+        old.rename(target)
+        old.symlink_to(target, target_is_directory=True)
+    elif protected == "malformed":
+        marker.write_text("{invalid")
+    elif protected == "nonterminal":
+        marker.write_text(json.dumps({"result": "running", "error": {"stage": "preflight"}}))
+    elif protected == "wrong-stage":
+        marker.write_text(json.dumps({"result": "failed", "error": {"stage": "migration"}}))
+    else:
+        (old / protected).write_text("keep")
+    before = {path.name: path.read_bytes() for path in old.iterdir() if path.is_file()}
+    for number in ("2", "3"):
+        directory = root / number
+        directory.mkdir()
+        (directory / "preflight.json").write_text(json.dumps(evidence))
+        (directory / "image-init-backend-0.json").write_text("{}")
+        (directory / "init-images.json").write_text("{}")
+        (directory / "cleanup.json").write_text("{}")
+    c.preflight_retention()
+    assert old.is_dir()
+    assert {path.name: path.read_bytes() for path in old.iterdir() if path.is_file()} == before
+    assert not (root / "2").exists()
+    assert (root / "3" / "preflight.json").exists()
+
+
+def test_preflight_retention_error_does_not_mask_admission_failure(system, monkeypatch):
+    factory, release, record, root = system
+    c = factory()
+    c.config["preflight_retention"] = 1
+    for number in ("1", "2"):
+        directory = root / number
+        directory.mkdir()
+        (directory / "preflight.json").write_text(json.dumps({
+            "result": "failed", "error": {"stage": "preflight"},
+        }))
+    failures = []
+
+    def no_unlink(path, *args, **kwargs):
+        failures.append(path)
+        raise OSError("private filesystem details")
+
+    monkeypatch.setattr(Path, "unlink", no_unlink)
+    record["fail"] = "prefetch"
+    with pytest.raises(module.DeploymentFailure) as failure:
+        c.deploy(release, API())
+    assert failure.value.details["check"] == "prefetch"
+    assert len(failures) == 1  # Stop on the first failure, no retry loop.
+    assert c.state["phase"] == "idle"
+    assert len(list(root.glob("*/preflight.json"))) == 3
 
 
 @pytest.fixture
@@ -603,7 +813,7 @@ def test_preparing_cache_failure_never_closes_traffic(system, monkeypatch):
     directory = root / "1"
     directory.mkdir()
     c.save("preparing", release=release.to_dict(), previous=c.state["current"], node="node",
-           directory=str(directory))
+           raw_source=copy.deepcopy(record["source"]), directory=str(directory))
     def missing(self):
         raise RuntimeError("credentials not to be exposed")
     monkeypatch.setattr(c.host_class, "verify_cached_images", missing)

@@ -44,8 +44,12 @@ approvals не нужны.
    DB/source backend/frontend проверяются и закрепляются immutable references для rollback.
    Локально импортированный S3 без repoDigest проверяется по совпадению текущего tag и config ID
    running container, без registry pull; digest-based S3 также поддерживается.
-   После удаления prefetch Pods повторяются source/cache/disk/RAM checks. Ошибка preflight
-   оставляет traffic открытым, не создаёт backup и не заменяет active state.
+   После удаления prefetch Pods повторяются source/cache/disk/RAM checks. Исходная spec
+   сохраняется отдельно от закреплённых recovery images и сравнивается с live spec после
+   предзагрузки и непосредственно перед closing (включая resume из preparing). Drift — отказ
+   без drain. На время операции запрещены параллельные ручные/GitOps изменения workloads:
+   проверка не заменяет атомарную блокировку Kubernetes. Ошибка preflight оставляет traffic
+   открытым, не создаёт backup и не заменяет active state.
 3. Закрыть frontend Service, остановить frontend/backend, дождаться завершения всех writers;
    затем штатно остановить PostgreSQL и SeaweedFS.
 4. Потоково зашифровать полный cold snapshot четырёх PVC (БД, backend data, home, S3).
@@ -127,7 +131,10 @@ waiting reason и exit code; отсутствие logs до старта не м
 Прежние `*.log` остаются только root-only 0600 для операторской приёмки: они могут
 содержать candidate output/данные, их нельзя публиковать или пересылать в Actions.
 Submit сообщает общий отказ; конкретный preflight detail оператор читает из journal
-и каталога попытки. Пустые preflight каталоги не вытесняют зашифрованные backups из retention.
+и каталога попытки. Preflight-only evidence не вытесняет зашифрованные backups из retention.
+Для завершившихся preflight failures действует отдельный best-effort лимит `preflight_retention`
+(5 по умолчанию); текущая попытка, неизвестные файлы, незавершённые попытки, backups и readback
+не удаляются этим проходом.
 
 ## Обновление уже установленного контроллера (отдельная операторская операция)
 

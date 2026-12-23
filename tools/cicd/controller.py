@@ -1027,6 +1027,9 @@ class Controller:
                 host.assert_release(current)
             with checked("preflight", "source"):
                 source = host.source()
+                # Prefetch pins recovery images in source; compare live specs to
+                # the untouched tags/configuration, not that recovery snapshot.
+                raw_source = copy.deepcopy(source)
             with checked("preflight", "backup"):
                 ColdBackup(self.config).preflight(self.root)
             with checked("preflight", "memory"):
@@ -1045,7 +1048,7 @@ class Controller:
                 self.memory_preflight()
             with checked("preflight", "post-pull-source"):
                 host.assert_release(current)
-                host.source()
+                require(host.source() == raw_source, "Source changed during prefetch")
                 host.verify_cached_images()
         except Exception as error:
             diagnostic = failure_details(error)
@@ -1055,12 +1058,15 @@ class Controller:
             except Exception as cleanup_error:
                 atomic_json(directory / "cleanup.json", failure_details(cleanup_error))
             raise
+        finally:
+            self.preflight_retention()
         source["db"]["spec"]["template"]["spec"]["containers"][0]["image"] = db_image
         self.save(
             "preparing",
             release=release.to_dict(),
             attempt=attempt,
             source=source,
+            raw_source=raw_source,
             db_image=db_image,
             node=node,
             directory=str(directory),
@@ -1085,12 +1091,17 @@ class Controller:
         directory = Path(s["directory"])
         host = self.host_class(self.config, directory)
         backup = ColdBackup(self.config)
-        if s["phase"] == "preparing" and s.get("node"):
-            # This durable phase precedes closing. A cache miss after a process
-            # restart must not turn a harmless preflight failure into downtime.
+        if s["phase"] == "preparing":
+            # No traffic has closed yet. Recheck after recovery as well as fresh
+            # admission; legacy pinned snapshots cannot prove the original spec.
             try:
-                with checked("preparing", "image-cache"):
-                    host.verify_cached_images()
+                if s.get("node"):
+                    with checked("preparing", "image-cache"):
+                        host.verify_cached_images()
+                with checked("preparing", "source"):
+                    require("raw_source" in s, "Missing original source; repeat preflight")
+                    host.assert_release(s["previous"])
+                    require(host.source() == s["raw_source"], "Source changed before closing")
             except Exception as error:
                 self.save("failed", current=s["previous"], error=type(error).__name__,
                           error_detail=failure_details(error))
@@ -1184,6 +1195,47 @@ class Controller:
     def prune_readback(directory):
         if (directory / "readback").exists():
             shutil.rmtree(directory / "readback")
+
+    def preflight_retention(self):
+        """Best-effort evidence-only cleanup, independent of backup retention."""
+        try:
+            keep = max(1, int(self.config.get("preflight_retention", 5)))
+            protected = Path(self.state["directory"]) if self.state.get("directory") else None
+            attempts = []
+            for directory in self.root.iterdir():
+                if (not directory.name.isdecimal() or directory.is_symlink()
+                        or not directory.is_dir() or directory == protected):
+                    continue
+                files = list(directory.iterdir())
+                # Never recurse: backup archives (including partials), readback,
+                # unknown files and symlinks make the entire attempt ineligible.
+                if not files or any(
+                    path.is_symlink() or not path.is_file() or not re.fullmatch(
+                        r"(?:preflight|cleanup|init-images|image-(?:backend|frontend|source-(?:backend|frontend|db|s3)|init-(?:backend|frontend|db|s3)-[0-9]+))[.]json",
+                        path.name,
+                    ) for path in files
+                ):
+                    continue
+                if not (directory / "preflight.json").is_file():
+                    continue
+                try:
+                    evidence = json.loads((directory / "preflight.json").read_text())
+                except ValueError:
+                    continue
+                if (not isinstance(evidence, dict) or evidence.get("result") != "failed"
+                        or not isinstance(evidence.get("error"), dict)
+                        or evidence["error"].get("stage") not in {"preflight", "preparing"}):
+                    continue
+                attempts.append((directory, files))
+            attempts.sort(key=lambda attempt: int(attempt[0].name))
+            for directory, files in attempts[:-keep]:
+                for path in files:
+                    path.unlink()
+                directory.rmdir()  # A newly added unknown file is never removed.
+        except (OSError, ValueError, TypeError):
+            # Stop after the first filesystem/configuration failure. In particular
+            # retention must not hide the original admission error or affect traffic.
+            print("preflight evidence cleanup deferred", flush=True)
 
     def retention(self):
         attempts = sorted(
