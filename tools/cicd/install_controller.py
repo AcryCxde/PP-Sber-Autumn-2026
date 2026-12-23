@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 
 from tools.cicd.cold_backup import atomic_json
-from tools.cicd.controller import STATE
+from tools.cicd.controller import STATE, SERVICE_SECONDS
 
 
 def k(*args, data=None):
@@ -217,14 +217,14 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/coreteams-deploy-execute
-TimeoutStartSec=3600
+TimeoutStartSec={service_seconds}
 UMask=0077
 WorkingDirectory=/
 StandardOutput=journal
 StandardError=journal
 [Install]
 WantedBy=multi-user.target
-""")
+""".format(service_seconds=SERVICE_SECONDS))
     subprocess.run(["systemctl", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "enable", "coreteams-deploy.service"], check=True)
     print("Installed persistent controller; no workload or data changes")

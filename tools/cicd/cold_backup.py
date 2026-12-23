@@ -1,5 +1,6 @@
 """Streaming encrypted snapshots of stopped local-path PVCs, independent of schemas."""
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -7,6 +8,42 @@ import shutil
 import stat
 import subprocess
 from pathlib import Path
+
+
+class DeploymentFailure(ValueError):
+    """Only controller-owned identifiers, never exception messages or command arguments."""
+
+    def __init__(self, details):
+        self.details = details
+        super().__init__(json.dumps(details, sort_keys=True))
+
+
+def failure_details(error):
+    if isinstance(error, DeploymentFailure):
+        return dict(error.details)
+    category = next(
+        (name for kind, name in (
+            (subprocess.TimeoutExpired, "timeout"),
+            (ValueError, "validation"),
+            (OSError, "io"),
+            (RuntimeError, "runtime"),
+        ) if isinstance(error, kind)),
+        "unexpected",
+    )
+    return {"category": category}
+
+
+@contextmanager
+def checked(stage, check):
+    """Callers supply literal identifiers; no external text is included in evidence."""
+    print(f"release check: {stage}/{check}", flush=True)
+    try:
+        yield
+    except Exception as error:
+        details = failure_details(error)
+        details.setdefault("stage", stage)
+        details.setdefault("check", check)
+        raise DeploymentFailure(details) from None
 
 
 def atomic_json(path: Path, value: dict) -> None:
@@ -98,18 +135,25 @@ class ColdBackup:
     def preflight(self, directory: Path) -> int:
         total = 0
         for path in self.volumes.values():
-            if not path.is_dir() or path.is_symlink():
-                raise ValueError("Persistent volume missing")
-            for folder, dirs, files in os.walk(path, followlinks=False):
-                for name in dirs + files:
-                    total += (Path(folder) / name).lstat().st_size
-        if total > self.max_bytes:
-            raise ValueError("Backup size exceeds configured resource budget")
-        if shutil.disk_usage(directory).free < total * 3 + 1024**3:
-            raise ValueError("Insufficient space for snapshot, rehearsal and recovery")
-        for path in (self.cert, self.key):
-            if not Path(path).is_file():
-                raise ValueError("Backup encryption credential missing")
+            # Configuration paths and names may be sensitive; do not emit them.
+            with checked("preflight", "backup-volumes"):
+                if not path.is_dir() or path.is_symlink():
+                    raise ValueError("Persistent volume missing")
+                def walk_error(error):
+                    raise error
+                for folder, dirs, files in os.walk(path, followlinks=False, onerror=walk_error):
+                    for name in dirs + files:
+                        total += (Path(folder) / name).lstat().st_size
+        with checked("preflight", "backup-budget"):
+            if total > self.max_bytes:
+                raise ValueError("Backup size exceeds configured resource budget")
+        with checked("preflight", "backup-space"):
+            if shutil.disk_usage(directory).free < total * 3 + 1024**3:
+                raise ValueError("Insufficient space for snapshot, rehearsal and recovery")
+        for label, path in (("backup-cert", self.cert), ("backup-key", self.key)):
+            with checked("preflight", label):
+                if not Path(path).is_file():
+                    raise ValueError("Backup encryption credential missing")
         return total
 
     def decrypt(self, directory: Path) -> Path:
