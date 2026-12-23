@@ -62,6 +62,16 @@ def system(tmp_path, monkeypatch):
                 for n in ("db", "s3", "backend", "frontend")
             }
 
+        def prefetch(self, release, source, db_image):
+            self.event("prefetch")
+            return "node"
+
+        def cleanup_prefetch(self):
+            pass
+
+        def verify_cached_images(self):
+            pass
+
         def image(self, name):
             return name + "@sha256:" + "c" * 64
 
@@ -346,3 +356,258 @@ def test_live_job_has_narrow_ingress_to_db_and_targets_pod_ip(tmp_path, monkeypa
         "10.42.1.10",
         "upgrade",
     ]
+
+
+@pytest.mark.parametrize("phase", ["idle", "failed", "succeeded"])
+@pytest.mark.parametrize("failure", ["public", "prefetch"])
+def test_preflight_failure_preserves_state_and_traffic(system, phase, failure):
+    factory, release, record, root = system
+    state = factory().state
+    state["phase"] = phase
+    (root / "state.json").write_text(json.dumps(state))
+    before = (root / "state.json").read_bytes()
+    record["fail"] = failure
+    with pytest.raises(module.DeploymentFailure):
+        factory().deploy(release, API())
+    assert (root / "state.json").read_bytes() == before
+    assert not {"close", "stop", "backup", "restore"} & set(record["events"])
+    evidence = list(root.glob("*/preflight.json"))
+    assert len(evidence) == 1
+    assert json.loads(evidence[0].read_text())["error"]["stage"] == "preflight"
+    record["fail"] = None
+    factory().deploy(release, API())
+    assert factory().state["phase"] == "succeeded"
+
+
+def test_retry_after_rollback_runs_new_prefetch(system):
+    factory, release, record, _ = system
+    record["fail"] = "upgrade"
+    with pytest.raises(RuntimeError):
+        factory().deploy(release, API())
+    assert factory().state["phase"] == "failed"
+    record["fail"] = None
+    record["events"].clear()
+    factory().deploy(release, API())
+    assert record["events"].index("prefetch") < record["events"].index("close")
+    assert factory().state["phase"] == "succeeded"
+
+
+def test_safe_command_diagnostic_drops_all_external_text(monkeypatch):
+    import subprocess
+    secret = "https://user:password@example.invalid/?token=secret"
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 42, b"", secret.encode()))
+    with pytest.raises(module.DeploymentFailure) as failure:
+        with module.checked("preflight", "test-command"):
+            module.run(["kubectl", "--kubeconfig=" + secret, "get", secret])
+    assert failure.value.details == {"stage": "preflight", "check": "test-command",
+                                     "command": "kubectl-get", "category": "exit", "exit_code": 42}
+    assert secret not in str(failure.value)
+
+
+def test_retention_ignores_empty_preflight_attempts(system):
+    factory, _, _, root = system
+    c = factory()
+    c.config["retention"] = 1
+    for number in ("1", "2", "3"):
+        (root / number).mkdir()
+    (root / "1" / "backup.json").write_text("{}")
+    c.retention()
+    assert (root / "1" / "backup.json").exists()
+
+
+@pytest.fixture
+def image_host(tmp_path, monkeypatch):
+    release = Release.parse(json.dumps(manifest()))
+    source = {}
+    pods = []
+    refs = {}
+    for index, name in enumerate(("backend", "frontend", "db", "s3"), 1):
+        ref = (release.images[name].repository + "@sha256:" + str(index) * 64
+               if name in {"backend", "frontend"} else "docker.io/library/postgres@sha256:" + "3" * 64)
+        if name == "s3":
+            ref = "chrislusf/seaweedfs:4.50"
+        refs[name] = ref
+        source[name] = {"spec": {"template": {"spec": {
+            "containers": [{"image": ref, "imagePullPolicy": "IfNotPresent"}],
+            "imagePullSecrets": [{"name": "existing-pull"}] if name in {"backend", "frontend"} else [],
+        }}}}
+        pods.append({"metadata": {"uid": name, "labels": {"app": name}},
+                     "spec": {"nodeName": "node"}, "status": {"phase": "Running", "containerStatuses": [{
+                         "ready": True, "containerID": "containerd://" + str(index) * 64,
+                         "imageID": "sha256:" + "9" * 64 if name == "s3" else ref,
+                     }]}})
+    host = module.Host({"kubeconfig": "unused", "namespace": "isolation"}, tmp_path)
+    resources, commands, cache = [], [], {}
+    for name, ref in refs.items():
+        cache[ref] = {"id": "sha256:" + "9" * 64, "repoDigests": [] if name == "s3" else [ref],
+                      "repoTags": ["docker.io/" + ref] if name == "s3" else []}
+    waiting = {"reason": "CreateContainerError", "message": "secret raw message"}
+    def apply(resource):
+        resources.append(resource)
+        if resource["kind"] == "Pod" and waiting["reason"] == "CreateContainerError":
+            ref = resource["spec"]["containers"][0]["image"]
+            # Config ID deliberately differs from CI image_id/manifest digest.
+            cache[ref] = {"id": "sha256:" + "f" * 64, "repoDigests": [ref]}
+    def run(args, **kw):
+        commands.append(args)
+        assert args[:2] == ["k3s", "crictl"]
+        if args[2] == "inspect":
+            index = int(args[3][0]) - 1
+            return json.dumps({"status": {"id": args[3], "labels": {"io.kubernetes.pod.uid": pods[index]["metadata"]["uid"]}}}).encode()
+        if args[3] not in cache:
+            raise module.DeploymentFailure({"command": "k3s", "category": "exit", "exit_code": 1})
+        return json.dumps({"status": cache[args[3]]}).encode()
+    monkeypatch.setattr(module, "run", run)
+    monkeypatch.setattr(host, "apply", apply)
+    monkeypatch.setattr(host, "image", lambda name: refs[name])
+    monkeypatch.setattr(host, "get", lambda kind, name=None: {"items": pods} if kind == "pods" else {
+        "status": {"containerStatuses": [{"state": {"waiting": waiting}}]}})
+    return host, release, source, refs, resources, commands, waiting, cache
+
+
+def test_exact_prefetch_never_executes_candidate_or_pulls_runner(image_host):
+    host, release, source, refs, resources, commands, _, _ = image_host
+    assert host.prefetch(release, source, refs["db"]) == "node"
+    host.verify_cached_images()
+    policy = resources[0]
+    assert policy["spec"]["ingress"] == policy["spec"]["egress"] == []
+    candidates = [r for r in resources if r["kind"] == "Pod"]
+    assert len(candidates) == 2  # already cached source images need no temporary Pod
+    for resource, name in zip(candidates, ("backend", "frontend")):
+        spec = resource["spec"]
+        container = spec["containers"][0]
+        assert container["image"] == release.images[name].repository + "@" + release.images[name].digest
+        assert spec["nodeName"] == "node" and not spec["automountServiceAccountToken"]
+        assert spec["imagePullSecrets"] == [{"name": "existing-pull"}]
+        assert container["command"] == ["/coreteams-no-exec/never"]
+        assert container["volumeMounts"][0]["mountPath"] == "/coreteams-no-exec"
+        assert container["volumeMounts"][0]["readOnly"]
+        assert "emptyDir" in spec["volumes"][0] and "hostPath" not in str(spec)
+        assert not container["env"] and "envFrom" not in container
+    assert all("runner" not in str(c) and "pull" not in c for c in commands)
+    assert all(c[:2] == ["k3s", "crictl"] for c in commands)
+    assert source["s3"]["spec"]["template"]["spec"]["containers"][0]["image"] == refs["s3"]
+
+
+def test_prefetch_pull_failure_is_not_create_error_success(image_host):
+    host, release, source, refs, _, _, waiting, _ = image_host
+    waiting["reason"] = "ErrImagePull"
+    with pytest.raises(module.DeploymentFailure) as error:
+        host.prefetch(release, source, refs["db"])
+    assert error.value.details["check"] == "image-backend"
+    assert error.value.details["category"] == "image-pull"
+    assert "secret" not in str(error.value)
+
+
+def test_missing_cached_image_fails_closed_before_drain(image_host):
+    host, release, source, refs, _, _, _, cache = image_host
+    host.prefetch(release, source, refs["db"])
+    cache.pop(refs["db"])
+    with pytest.raises(module.DeploymentFailure):
+        host.verify_cached_images()
+
+
+def test_job_failure_saves_safe_status_even_without_logs(tmp_path, monkeypatch):
+    host = module.Host({"kubeconfig": "unused"}, tmp_path)
+    monkeypatch.setattr(host, "apply", lambda r: None)
+    monkeypatch.setattr(host, "pod_ip", lambda a: "10.1.1.1")
+    monkeypatch.setattr(host, "get", lambda kind, name=None: {"items": []} if name is None else {
+        "status": {"conditions": [{"type": "Failed", "status": "True", "reason": "DeadlineExceeded", "message": "password"}]}})
+    def no_logs(*a, **kw):
+        raise RuntimeError("credentials")
+    monkeypatch.setattr(host, "k", no_logs)
+    with pytest.raises(module.DeploymentFailure, match="job-failed"):
+        host.job("upgrade", {"release": manifest(), "attempt": "1",
+                             "source": {"backend": {"spec": {"template": {"spec": {}}}}}})
+    evidence = json.loads(next(tmp_path.glob("*.status.json")).read_text())
+    assert evidence["reasons"] == ["DeadlineExceeded"]
+    assert "password" not in str(evidence)
+
+
+def test_smoke_malformed_identities_is_safely_identified(tmp_path):
+    identity = tmp_path / "identities"
+    identity.write_text('{"password":"do-not-leak" BROKEN')
+    host = module.Host({"kubeconfig": "unused", "public_origin": "http://unused",
+                        "smoke_identities": str(identity)}, tmp_path)
+    with pytest.raises(module.DeploymentFailure) as error:
+        host.smoke(public=True)
+    assert error.value.details == {"stage": "smoke", "check": "identities", "category": "validation"}
+    assert "do-not-leak" not in str(error.value)
+
+
+
+def test_consecutive_release_preserves_prefetch_admission(system):
+    factory, release, record, _ = system
+    factory().deploy(release, API())
+    next_data = release.to_dict()
+    next_data["sha"] = "f" * 40
+    record["events"].clear()
+    factory().deploy(Release.parse(json.dumps(next_data)), API())
+    assert record["events"].index("prefetch") < record["events"].index("close")
+    assert factory().state["current"]["sha"] == "f" * 40
+
+
+def test_prefetch_supports_digest_s3_and_existing_never_policy(image_host):
+    host, release, source, refs, _, _, _, cache = image_host
+    s3 = "docker.io/library/s3@sha256:" + "8" * 64
+    source["s3"]["spec"]["template"]["spec"]["containers"][0]["image"] = s3
+    cache[s3] = {"id": "sha256:" + "9" * 64, "repoDigests": [s3]}
+    original_get = host.get
+    def get(kind, name=None):
+        value = original_get(kind, name)
+        if kind == "pods":
+            value["items"][-1]["status"]["containerStatuses"][0]["imageID"] = s3
+        return value
+    host.get = get
+    source["backend"]["spec"]["template"]["spec"]["containers"][0]["imagePullPolicy"] = "Never"
+    host.prefetch(release, source, refs["db"])
+    host.verify_cached_images()
+
+
+def test_prefetch_timeout_is_bounded_and_safe(image_host, monkeypatch):
+    host, release, source, refs, _, _, waiting, _ = image_host
+    waiting["reason"] = "ContainerCreating"
+    clock = [0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + 600))
+    with pytest.raises(module.DeploymentFailure) as error:
+        host.prefetch(release, source, refs["db"])
+    assert error.value.details["category"] == "timeout"
+    assert clock[0] == module.IMAGE_PREFETCH_SECONDS
+
+
+def test_cleanup_explicitly_drains_job_pods(tmp_path, monkeypatch):
+    host = module.Host({"kubeconfig": "unused"}, tmp_path)
+    calls = []
+    monkeypatch.setattr(host, "k", lambda *a, **kw: calls.append((a, kw)))
+    host.cleanup()
+    assert calls[0][0][1] == "jobs"
+    assert calls[1][0][1] == "pods"
+    assert calls[1][0][3] == "coreteams-release in (rehearsal,live)"
+    assert "--wait=true" in calls[1][0]
+
+
+def test_timeout_budgets_and_installer_unit_are_consistent():
+    from tools.cicd import install_controller
+    text = Path(install_controller.__file__).read_text()
+    assert "TimeoutStartSec={service_seconds}" in text
+    assert ".format(service_seconds=SERVICE_SECONDS)" in text
+    assert module.IMAGE_PREFETCH_SECONDS > 8 * 60 + 42
+    assert module.IMAGE_PREFETCH_SECONDS < module.SUBMIT_SECONDS < 120 * 60 < module.SERVICE_SECONDS
+    assert module.JOB_START_SECONDS + module.JOB_EXECUTION_SECONDS == 420
+
+
+def test_preparing_cache_failure_never_closes_traffic(system, monkeypatch):
+    factory, release, record, root = system
+    c = factory()
+    directory = root / "1"
+    directory.mkdir()
+    c.save("preparing", release=release.to_dict(), previous=c.state["current"], node="node",
+           directory=str(directory))
+    def missing(self):
+        raise RuntimeError("credentials not to be exposed")
+    monkeypatch.setattr(c.host_class, "verify_cached_images", missing)
+    with pytest.raises(module.DeploymentFailure):
+        c.execute(release)
+    assert c.state["phase"] == "failed"
+    assert not {"close", "stop", "backup", "restore"} & set(record["events"])

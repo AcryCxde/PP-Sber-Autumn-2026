@@ -87,6 +87,6 @@ def test_file_larger_than_192mib_is_streamed(snapshot):
 def test_budget_is_checked_before_backup(snapshot):
     backup, directory = snapshot
     backup.max_bytes = 1
-    with pytest.raises(ValueError, match="resource budget"):
+    with pytest.raises(ValueError, match="backup-budget"):
         backup.preflight(directory)
     assert not (directory / "snapshot.cms").exists()

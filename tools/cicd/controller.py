@@ -6,6 +6,7 @@ import hashlib
 from http.cookies import SimpleCookie
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from tools.cicd.cold_backup import ColdBackup, atomic_json
+from tools.cicd.cold_backup import (
+    ColdBackup, DeploymentFailure, atomic_json, checked, failure_details,
+)
 from tools.cicd.release import Release, _json
 from tools.cicd.verify_release import (
     GitHubAPI,
@@ -41,16 +44,48 @@ ACTIVE = {
 }
 
 
+# Pulls get a single, pre-drain wall-clock budget, not one full budget per image.
+IMAGE_PREFETCH_SECONDS = 1800
+JOB_START_SECONDS = 120
+JOB_EXECUTION_SECONDS = 300
+SERVICE_SECONDS = 10800  # Recovery must not be killed at the former one-hour boundary.
+SUBMIT_SECONDS = 6600   # Below the workflow's 120 minutes; only the waiter is stopped.
+
+
+def command_label(args):
+    executable = Path(args[0]).name
+    if executable == "kubectl":
+        options = iter(args[1:])
+        verb = "unknown"
+        for argument in options:
+            if argument in {"-n", "--namespace", "--kubeconfig", "--context"}:
+                next(options, None)
+            elif not argument.startswith("-"):
+                verb = argument
+                break
+        return "kubectl-" + (verb if verb in {
+            "get", "apply", "patch", "scale", "wait", "exec", "logs", "delete",
+        } else "other")
+    if executable == "k3s" and args[1:3] in (["crictl", "inspect"], ["crictl", "inspecti"]):
+        return "cri-" + args[2]
+    return executable if executable == "systemctl" else "other"
+
+
 def run(args, *, data=None, timeout=60):
-    result = subprocess.run(
-        args,
-        input=data,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-    )
+    label = command_label(args)
+    try:
+        result = subprocess.run(
+            args, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise DeploymentFailure({"command": label, "category": "timeout"}) from None
+    except OSError:
+        raise DeploymentFailure({"command": label, "category": "launch"}) from None
     if result.returncode:
-        raise RuntimeError("Command failed: " + Path(args[0]).name)
+        raise DeploymentFailure({
+            "command": label, "category": "exit", "exit_code": result.returncode,
+        })
     return result.stdout
 
 
@@ -74,6 +109,203 @@ class Host:
             config.get("namespace", "coreteams"),
             "--request-timeout=30s",
         ]
+
+    def prefetch(self, release, source, db_image):
+        """Kubelet pulls with existing Secret refs; an empty mount prevents exec.
+
+        Even a hostile image cannot provide the requested executable: the entire
+        absolute command directory is shadowed by a fresh read-only emptyDir.
+        CRI evidence, not CreateContainerError or messages, establishes success.
+        """
+        deadline = time.monotonic() + IMAGE_PREFETCH_SECONDS
+
+        def cri(*args):
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "Image prefetch budget exhausted")
+            return json.loads(run(["k3s", "crictl", *args], timeout=min(30, remaining)))
+
+        with checked("preflight", "image-runtime"):
+            pods = self.get("pods")["items"]
+            nodes = set()
+            for app in ("backend", "frontend", "db", "s3"):
+                matching = [p for p in pods if p["metadata"].get("labels", {}).get("app") == app]
+                require(len(matching) == 1, "Expected one runtime pod")
+                pod = matching[0]
+                require(not pod["metadata"].get("deletionTimestamp"), "Runtime pod terminating")
+                require(pod["status"]["phase"] == "Running", "Runtime pod not running")
+                nodes.add(pod["spec"]["nodeName"])
+                for status in pod["status"]["containerStatuses"]:
+                    require(status.get("ready"), "Runtime container not ready")
+                    identifier = status["containerID"]
+                    require(re.fullmatch(r"containerd://[0-9a-f]{64}", identifier) is not None,
+                            "Unsupported runtime")
+                    local = cri("inspect", identifier.split("://")[1])["status"]
+                    require(local["id"] == identifier.split("://")[1], "Wrong local CRI")
+                    require(local["labels"]["io.kubernetes.pod.uid"] == pod["metadata"]["uid"],
+                            "Wrong local pod identity")
+            require(len(nodes) == 1, "Only single-node deployment is supported")
+            node = nodes.pop()
+            for name in ("backend", "frontend", "db", "s3"):
+                spec = source[name]["spec"]["template"]["spec"]
+                require(not spec.get("nodeName") or spec["nodeName"] == node, "Unexpected node binding")
+                # Preserve source snapshots; pin only candidate/temporary Pods.
+                require(not spec.get("nodeSelector") and not spec.get("affinity"),
+                        "Unsupported scheduling scope")
+                require(len(spec["containers"]) == 1 and not spec.get("initContainers"),
+                        "Unsupported sidecar/init image scope")
+                require(spec["containers"][0].get("imagePullPolicy", "IfNotPresent") in {"IfNotPresent", "Never"},
+                        "Only cached image startup is supported")
+
+        # source() rejects non-CLI executor: the published runner is not executed
+        # in this runtime and must not be pulled into an unrelated Docker daemon.
+        targets = [(name, image.repository + "@" + image.digest,
+                    source[name]["spec"]["template"]["spec"].get("imagePullSecrets", []))
+                   for name, image in release.images.items() if name in {"backend", "frontend"}]
+        with checked("preflight", "source-s3-cache"):
+            # SeaweedFS can be a locally imported image with no repoDigests.
+            # Bind its existing tag to the running config ID; do not pull it.
+            s3_ref = source["s3"]["spec"]["template"]["spec"]["containers"][0]["image"]
+            require(re.fullmatch(r"[a-z0-9][a-z0-9./:_-]*(?:@sha256:[0-9a-f]{64})?", s3_ref) is not None,
+                    "Unsupported S3 reference")
+            s3_pod = next(p for p in pods if p["metadata"].get("labels", {}).get("app") == "s3")
+            s3_id = s3_pod["status"]["containerStatuses"][0]["imageID"]
+            s3_local = cri("inspecti", s3_ref)["status"]
+            require(re.fullmatch(r"sha256:[0-9a-f]{64}", s3_local["id"]) is not None,
+                    "Invalid S3 config identity")
+            if "@sha256:" in s3_id:
+                require(s3_id in s3_local.get("repoDigests", []), "S3 cache digest mismatch")
+                s3_ref = s3_id
+                source["s3"]["spec"]["template"]["spec"]["containers"][0]["image"] = s3_id
+            else:
+                require(s3_id == s3_local["id"] and s3_local.get("repoTags"), "S3 cache identity mismatch")
+            atomic_json(self.directory / "image-source-s3.json", {
+                "reference": s3_ref, "cri_id": s3_local["id"], "local_only": "@sha256:" not in s3_ref,
+            })
+        for name in ("backend", "frontend", "db"):
+            reference = db_image if name == "db" else self.image(name)
+            targets.append(("source-" + name, reference,
+                            source[name]["spec"]["template"]["spec"].get("imagePullSecrets", [])))
+        for name in ("backend", "frontend", "db"):
+            # Pin recovery to the observed runtime, never the original mutable tag.
+            reference = next(ref for label, ref, _ in targets if label == "source-" + name)
+            source[name]["spec"]["template"]["spec"]["containers"][0]["image"] = reference
+        self.apply({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": "coreteams-release-prefetch"},
+            "spec": {"podSelector": {"matchLabels": {"coreteams-release": "prefetch"}},
+                     "policyTypes": ["Ingress", "Egress"], "ingress": [], "egress": []},
+        })
+        for label, reference, secrets in targets:
+            with checked("preflight", "image-" + label):
+                require(re.fullmatch(r"[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}", reference) is not None,
+                        "Immutable image reference required")
+                try:
+                    cached = cri("inspecti", reference)["status"]
+                except DeploymentFailure as error:
+                    if error.details.get("category") != "exit":
+                        raise
+                    require(not label.startswith("source-"), "Source image cache missing")
+                else:
+                    require(reference in cached["repoDigests"] and
+                            re.fullmatch(r"sha256:[0-9a-f]{64}", cached.get("id", "")) is not None,
+                            "Cached image identity mismatch")
+                    atomic_json(self.directory / ("image-" + label + ".json"), {
+                        "reference": reference, "cri_id": cached["id"],
+                    })
+                    continue
+                name = "coreteams-release-prefetch-" + label
+                self.apply({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": name, "labels": {"coreteams-release": "prefetch"}},
+                    "spec": {
+                        "nodeName": node, "restartPolicy": "Never",
+                        "automountServiceAccountToken": False, "enableServiceLinks": False,
+                        "activeDeadlineSeconds": IMAGE_PREFETCH_SECONDS,
+                        "imagePullSecrets": secrets,
+                        "securityContext": {"runAsNonRoot": True, "runAsUser": 1000},
+                        "volumes": [{"name": "no-exec", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}}],
+                        "containers": [{
+                            "name": "prefetch", "image": reference, "imagePullPolicy": "IfNotPresent",
+                            "command": ["/coreteams-no-exec/never"], "args": [],
+                            "workingDir": "/", "env": [],
+                            "volumeMounts": [{"name": "no-exec", "mountPath": "/coreteams-no-exec", "readOnly": True}],
+                            "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                                "capabilities": {"drop": ["ALL"]}},
+                            "resources": {"requests": {"cpu": "1m", "memory": "8Mi"},
+                                          "limits": {"cpu": "10m", "memory": "16Mi"}},
+                        }],
+                    },
+                })
+                while time.monotonic() < deadline:
+                    pod = self.get("pod", name)
+                    statuses = pod.get("status", {}).get("containerStatuses", [])
+                    require(not any(c.get("state", {}).get("running") or c.get("state", {}).get("terminated")
+                                    for c in statuses), "Prefetch command unexpectedly executed")
+                    # No exception messages from CRI are ever exposed. A missing
+                    # cache entry is transient while kubelet is still pulling.
+                    try:
+                        inspection = cri("inspecti", reference)["status"]
+                    except DeploymentFailure as error:
+                        if error.details.get("category") != "exit":
+                            raise
+                    else:
+                        require(reference in inspection["repoDigests"], "CRI digest mismatch")
+                        require(re.fullmatch(r"sha256:[0-9a-f]{64}", inspection.get("id", "")) is not None,
+                                "Missing CRI config identity")
+                        # CI image_id may be the Docker manifest ID. CRI id is
+                        # the config digest, not comparable to that field.
+                        atomic_json(self.directory / ("image-" + label + ".json"), {
+                            "reference": reference, "cri_id": inspection["id"],
+                        })
+                        break
+                    waiting = next((c.get("state", {}).get("waiting", {}).get("reason") for c in statuses), None)
+                    if waiting in {"ErrImagePull", "ImagePullBackOff", "InvalidImageName"}:
+                        raise DeploymentFailure({"category": "image-pull"})
+                    time.sleep(2)
+                else:
+                    raise DeploymentFailure({"category": "timeout"})
+        return node
+
+    def job_diagnostic(self, name):
+        """Allowlist only; never persist API message, command or environment."""
+        pods = self.get("pods")["items"]
+        result = []
+        for pod in pods:
+            labels = pod["metadata"].get("labels", {})
+            if labels.get("job-name") != name:
+                continue
+            for status in pod.get("status", {}).get("containerStatuses", []):
+                state = status.get("state", {})
+                waiting = state.get("waiting", {}).get("reason")
+                entry = {}
+                if waiting in {"ErrImageNeverPull", "ErrImagePull", "ImagePullBackOff", "CreateContainerError", "ContainerCreating"}:
+                    entry["waiting"] = waiting
+                terminated = state.get("terminated", {})
+                if type(terminated.get("exitCode")) is int:
+                    entry["exit_code"] = terminated["exitCode"]
+                if terminated.get("reason") in {"Completed", "Error", "OOMKilled", "DeadlineExceeded"}:
+                    entry["reason"] = terminated["reason"]
+                result.append(entry)
+        return result
+
+    def verify_cached_images(self):
+        for path in sorted(self.directory.glob("image-*.json")):
+            evidence = json.loads(path.read_text())
+            inspection = json.loads(run(
+                ["k3s", "crictl", "inspecti", evidence["reference"]], timeout=30,
+            ))["status"]
+            require(re.fullmatch(r"sha256:[0-9a-f]{64}", inspection["id"]) is not None,
+                    "Invalid CRI config identity")
+            require(inspection["id"] == evidence["cri_id"], "Image cache changed")
+            if not evidence.get("local_only"):
+                require(evidence["reference"] in inspection["repoDigests"], "Image cache lost exact digest")
+        require(len(list(self.directory.glob("image-*.json"))) == 6, "Incomplete image cache evidence")
+
+    def cleanup_prefetch(self):
+        self.k("delete", "pods", "-l", "coreteams-release=prefetch",
+               "--ignore-not-found=true", "--wait=true", "--timeout=60s", timeout=70)
+        self.k("delete", "networkpolicy", "coreteams-release-prefetch",
+               "--ignore-not-found=true", "--wait=true", timeout=60)
 
     def k(self, *args, data=None, timeout=60):
         return run([*self.kube, *args], data=data, timeout=timeout)
@@ -198,6 +430,7 @@ class Host:
                 "containers"
             ][0]["image"]
             require(actual == expected, "Installed images differ from recorded release")
+            require(self.image(name) == expected, "Running images differ from recorded release")
 
     def image(self, name):
         pods = [
@@ -284,7 +517,12 @@ class Host:
         )
         frontend = backend if public else "http://" + self.pod_ip("frontend")
         # Existing dedicated accounts; routine sign-in avoids expiring fixed smoke cookies.
-        identities = json.loads(Path(self.config["smoke_identities"]).read_text())
+        with checked("smoke", "identities"):
+            identities = json.loads(Path(self.config["smoke_identities"]).read_text())
+            for role in ("admin", "user"):
+                identity = identities[role]
+                require(isinstance(identity["email"], str) and isinstance(identity["password"], str)
+                        and isinstance(identity["id"], (str, int)), "Invalid smoke identity")
         sessions = {}
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         for role in ("admin", "user"):
@@ -297,17 +535,18 @@ class Host:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with opener.open(request, timeout=15) as response:
-                require(response.status == 200, "Smoke account sign-in failed")
-                account = json.loads(response.read(65536))
-                require(
-                    account["id"] == identity["id"] and account["role"] == role,
-                    "Smoke account role/identity changed",
-                )
-                cookies = SimpleCookie()
-                for header in response.headers.get_all("Set-Cookie", []):
-                    cookies.load(header)
-                sessions[role + "_session"] = cookies["coreteams_session"].value
+            with checked("smoke", "login-" + role):
+                with opener.open(request, timeout=15) as response:
+                    require(response.status == 200, "Smoke account sign-in failed")
+                    account = json.loads(response.read(65536))
+                    require(
+                        account["id"] == identity["id"] and account["role"] == role,
+                        "Smoke account role/identity changed",
+                    )
+                    cookies = SimpleCookie()
+                    for header in response.headers.get_all("Set-Cookie", []):
+                        cookies.load(header)
+                    sessions[role + "_session"] = cookies["coreteams_session"].value
         overview = "/api/admin/v1/overview?active_page=2147483647&attention_page=2147483647&page_size=1"
         checks = [
             (frontend, "/", 200, None),
@@ -324,22 +563,23 @@ class Host:
             ),
             (backend, "/api/scenarios", 200, sessions["user_session"]),
         ]
-        for origin, path, expected, cookie in checks:
-            headers = {"Cookie": "coreteams_session=" + cookie} if cookie else {}
-            request = urllib.request.Request(origin + path, headers=headers)
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            try:
-                response = opener.open(request, timeout=15)
-            except urllib.error.HTTPError as error:
-                response = error
-            with response:
-                require(response.status == expected, "HTTP auth smoke failed")
-                body = response.read(1024 * 1024 + 1)
-                require(len(body) <= 1024 * 1024, "HTTP smoke response too large")
-                if expected == 200 and path.startswith("/api/"):
-                    require(
-                        isinstance(json.loads(body), (dict, list)), "Invalid API JSON"
-                    )
+        for index, (origin, path, expected, cookie) in enumerate(checks):
+            with checked("smoke", "http-" + str(index)):
+                headers = {"Cookie": "coreteams_session=" + cookie} if cookie else {}
+                request = urllib.request.Request(origin + path, headers=headers)
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                try:
+                    response = opener.open(request, timeout=15)
+                except urllib.error.HTTPError as error:
+                    response = error
+                with response:
+                    require(response.status == expected, "HTTP auth smoke failed")
+                    body = response.read(1024 * 1024 + 1)
+                    require(len(body) <= 1024 * 1024, "HTTP smoke response too large")
+                    if expected == 200 and path.startswith("/api/"):
+                        require(
+                            isinstance(json.loads(body), (dict, list)), "Invalid API JSON"
+                        )
 
     def db_exec(self, args, *, clone=False):
         target = "pod/coreteams-release-db" if clone else "deployment/db"
@@ -370,6 +610,8 @@ class Host:
         # Same physical server build and PGDATA, isolated from production network.
         self.cleanup()
         template = copy.deepcopy(state["source"]["db"]["spec"]["template"]["spec"])
+        if state.get("node"):
+            template["nodeName"] = state["node"]
         template["automountServiceAccountToken"] = False
         template["restartPolicy"] = "Never"
         template["volumes"] = [
@@ -382,6 +624,8 @@ class Host:
             }
         ]
         template["containers"][0]["image"] = state["db_image"]
+        if state.get("node"):
+            template["containers"][0]["imagePullPolicy"] = "Never"
         template["containers"][0]["readinessProbe"]["exec"]["command"] = [
             "pg_isready",
             "-h",
@@ -518,7 +762,8 @@ class Host:
             command = [
                 "python",
                 "-c",
-                "import os,sys;from sqlalchemy.engine import make_url;"
+                "import os,sys,signal;signal.signal(signal.SIGALRM,lambda *_:os._exit(124));"
+                "signal.alarm(300);from sqlalchemy.engine import make_url;"
                 'u=make_url(os.environ["DATABASE_URL"]);'
                 'os.environ["DATABASE_URL"]=u.set(host=sys.argv[1],port=5432).render_as_string(hide_password=False);'
                 'sys.argv=["backend.migrate",sys.argv[2]];'
@@ -537,10 +782,13 @@ class Host:
                     },
                     "spec": {
                         "backoffLimit": 0,
-                        "activeDeadlineSeconds": 300,
+                        # Bounds scheduling/startup separately from the watchdog
+                        # that starts when the container actually executes.
+                        "activeDeadlineSeconds": JOB_START_SECONDS + JOB_EXECUTION_SECONDS,
                         "template": {
                             "metadata": {"labels": {"coreteams-release": label}},
                             "spec": {
+                                **({"nodeName": state["node"]} if state.get("node") else {}),
                                 "restartPolicy": "Never",
                                 "automountServiceAccountToken": False,
                                 "securityContext": {
@@ -557,6 +805,7 @@ class Host:
                                         + "@"
                                         + release.backend.digest,
                                         "command": command,
+                                        "imagePullPolicy": "Never" if state.get("node") else "IfNotPresent",
                                         "env": env,
                                         "resources": {
                                             "requests": {
@@ -576,7 +825,7 @@ class Host:
                     },
                 }
             )
-        deadline = time.monotonic() + 360
+        deadline = time.monotonic() + JOB_START_SECONDS + JOB_EXECUTION_SECONDS + 30
         while time.monotonic() < deadline:
             job = self.get("job", name)
             conditions = job.get("status", {}).get("conditions", [])
@@ -587,14 +836,40 @@ class Host:
                 c["type"] == "Failed" and c["status"] == "True" for c in conditions
             )
             if completed or failed:
-                log = self.k("logs", "job/" + name, "--all-containers=true")
-                log_path = self.directory / (name + ".log")
-                log_path.write_bytes(log)
-                os.chmod(log_path, 0o600)
-                require(completed, "Migration job failed: " + mode)
+                # Persist safe status before logs: a container may never start,
+                # and raw Kubernetes messages/logs can contain DB credentials.
+                reasons = [c.get("reason") for c in conditions
+                           if c.get("reason") in {"DeadlineExceeded", "BackoffLimitExceeded", "PodFailurePolicy"}]
+                try:
+                    containers = self.job_diagnostic(name)
+                except Exception:
+                    containers = []
+                atomic_json(self.directory / (name + ".status.json"), {
+                    "result": "complete" if completed else "failed", "mode": mode, "reasons": reasons,
+                    "containers": containers,
+                })
+                # Preserve the existing private log contract for operator/isolated
+                # acceptance evidence. Never include log contents in diagnostics.
+                try:
+                    log = self.k("logs", "job/" + name, "--all-containers=true")
+                    log_path = self.directory / (name + ".log")
+                    with log_path.open("wb") as stream:
+                        os.fchmod(stream.fileno(), 0o600)
+                        stream.write(log)
+                except Exception:
+                    pass
+                if failed:
+                    raise DeploymentFailure({"stage": "migration", "check": mode, "category": "job-failed"})
                 return
             time.sleep(2)
-        raise RuntimeError("Migration Job timeout")
+        try:
+            containers = self.job_diagnostic(name)
+        except Exception:
+            containers = []
+        atomic_json(self.directory / (name + ".status.json"), {
+            "result": "timeout", "mode": mode, "containers": containers,
+        })
+        raise DeploymentFailure({"stage": "migration", "check": mode, "category": "timeout"})
 
     def cleanup(self):
         self.k(
@@ -606,6 +881,10 @@ class Host:
             "--wait=true",
             timeout=90,
         )
+        # Job deletion acknowledgement precedes garbage collection of its Pods.
+        # Wait explicitly before source() or restoring persistent data.
+        self.k("delete", "pods", "-l", "coreteams-release in (rehearsal,live)",
+               "--ignore-not-found=true", "--wait=true", "--timeout=60s", timeout=70)
         self.k(
             "delete",
             "pod",
@@ -621,10 +900,13 @@ class Controller:
         self.config, self.root, self.host_class = config, root, host_class
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = self.root / "state.json"
+        self.reload()
+
+    def reload(self):
         self.state = (
             json.loads(self.path.read_text())
             if self.path.exists()
-            else {"phase": "idle", "current": config["initial_release"]}
+            else {"phase": "idle", "current": self.config["initial_release"]}
         )
 
     def save(self, phase, **fields):
@@ -636,6 +918,7 @@ class Controller:
     def deploy(self, release, api):
         with (self.root / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            self.reload()
             return self.locked(release, api)
 
     def locked(self, release, api):
@@ -669,19 +952,42 @@ class Controller:
         directory = self.root / attempt
         directory.mkdir(mode=0o700)
         host = self.host_class(self.config, directory)
-        host.assert_release(current)
-        source = host.source()
-        ColdBackup(self.config).preflight(self.root)
-        available = int(
-            next(
-                line.split()[1]
-                for line in Path("/proc/meminfo").read_text().splitlines()
-                if line.startswith("MemAvailable:")
-            )
-        )
-        require(available >= 1024 * 1024, "Insufficient free memory before drain")
-        host.smoke(public=True)
-        db_image = host.image("db")
+        try:
+            with checked("preflight", "cleanup"):
+                host.cleanup_prefetch()
+                host.cleanup()
+            with checked("preflight", "installed-release"):
+                host.assert_release(current)
+            with checked("preflight", "source"):
+                source = host.source()
+            with checked("preflight", "backup"):
+                ColdBackup(self.config).preflight(self.root)
+            with checked("preflight", "memory"):
+                self.memory_preflight()
+            with checked("preflight", "public-smoke"):
+                host.smoke(public=True)
+            with checked("preflight", "db-image"):
+                db_image = host.image("db")
+            with checked("preflight", "prefetch"):
+                node = host.prefetch(release, source, db_image)
+            # Pulling can consume both disk and RAM; repeat checks before drain.
+            with checked("preflight", "post-pull-cleanup"):
+                host.cleanup_prefetch()
+            with checked("preflight", "post-pull-resources"):
+                ColdBackup(self.config).preflight(self.root)
+                self.memory_preflight()
+            with checked("preflight", "post-pull-source"):
+                host.assert_release(current)
+                host.source()
+                host.verify_cached_images()
+        except Exception as error:
+            diagnostic = failure_details(error)
+            atomic_json(directory / "preflight.json", {"result": "failed", "error": diagnostic})
+            try:
+                host.cleanup_prefetch()
+            except Exception as cleanup_error:
+                atomic_json(directory / "cleanup.json", failure_details(cleanup_error))
+            raise
         source["db"]["spec"]["template"]["spec"]["containers"][0]["image"] = db_image
         self.save(
             "preparing",
@@ -689,19 +995,42 @@ class Controller:
             attempt=attempt,
             source=source,
             db_image=db_image,
+            node=node,
             directory=str(directory),
             previous=current,
             error=None,
+            error_detail=None,
             backup_verified=False,
             schema=None,
         )
         self.execute(release)
+
+    @staticmethod
+    def memory_preflight():
+        available = int(next(
+            line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
+            if line.startswith("MemAvailable:")
+        ))
+        require(available >= 1024 * 1024, "Insufficient free memory before drain")
 
     def execute(self, release):
         s = self.state
         directory = Path(s["directory"])
         host = self.host_class(self.config, directory)
         backup = ColdBackup(self.config)
+        if s["phase"] == "preparing" and s.get("node"):
+            # This durable phase precedes closing. A cache miss after a process
+            # restart must not turn a harmless preflight failure into downtime.
+            try:
+                with checked("preparing", "image-cache"):
+                    host.verify_cached_images()
+            except Exception as error:
+                self.save("failed", current=s["previous"], error=type(error).__name__,
+                          error_detail=failure_details(error))
+                atomic_json(directory / "preflight.json", {
+                    "result": "failed", "error": failure_details(error),
+                })
+                raise
         try:
             phase = s["phase"]
             if phase in {"restoring", "reopening_source"}:
@@ -746,7 +1075,7 @@ class Controller:
                 host.smoke(public=False)
                 host.gate(True)
                 host.smoke(public=True)
-                self.save("succeeded", current=release.to_dict(), error=None)
+                self.save("succeeded", current=release.to_dict(), error=None, error_detail=None)
                 try:
                     self.prune_readback(directory)
                     self.retention()
@@ -756,7 +1085,7 @@ class Controller:
                     )
         except Exception as error:
             if s["phase"] == "opening":
-                self.save("opening", error=type(error).__name__)
+                self.save("opening", error=type(error).__name__, error_detail=failure_details(error))
                 # Never restore an old snapshot after traffic might have opened.
                 raise
             if s["phase"] not in {
@@ -765,7 +1094,7 @@ class Controller:
                 "failed",
                 "succeeded",
             }:
-                self.save("restoring", error=type(error).__name__)
+                self.save("restoring", error=type(error).__name__, error_detail=failure_details(error))
                 self.rollback(host, backup, directory)
             raise
 
@@ -794,6 +1123,7 @@ class Controller:
             (p for p in self.root.iterdir() if p.is_dir() and p.name.isdecimal()),
             key=lambda p: int(p.name),
         )
+        attempts = [p for p in attempts if (p / "backup.json").is_file()]
         for directory in attempts[: -self.config.get("retention", 5)]:
             shutil.rmtree(directory)
 
@@ -823,7 +1153,7 @@ def submit(config):
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (STATE / "submit.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        deadline = time.monotonic() + 3600
+        deadline = time.monotonic() + SUBMIT_SECONDS
         while run(
             [
                 "systemctl",
@@ -881,6 +1211,7 @@ def main():
             submit(config)
     except Exception as error:
         print("deployment failed: " + type(error).__name__, file=sys.stderr)
+        print("deployment detail: " + json.dumps(failure_details(error), sort_keys=True), file=sys.stderr)
         return 1
     return 0
 
