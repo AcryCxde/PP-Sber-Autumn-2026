@@ -89,6 +89,29 @@ def run(args, *, data=None, timeout=60):
     return result.stdout
 
 
+def prefetch_never_started(status):
+    if "started" in status and status["started"] is not False:
+        return False
+    for field in ("state", "lastState"):
+        state = status.get(field, {})
+        if not isinstance(state, dict) or "running" in state:
+            return False
+        if "terminated" not in state:
+            continue
+        terminated = state["terminated"]
+        # containerd reports a failed pre-exec start as StartError/128. Kubelet
+        # serializes its zero startedAt as the Unix epoch; any other/missing
+        # timestamp is ambiguous. Messages are neither evidence nor diagnostics.
+        if not (isinstance(terminated, dict)
+                and terminated.get("reason") == "StartError"
+                and type(terminated.get("exitCode")) is int and terminated["exitCode"] == 128
+                and terminated.get("startedAt") == "1970-01-01T00:00:00Z"
+                and ("signal" not in terminated or
+                     (type(terminated["signal"]) is int and terminated["signal"] == 0))):
+            return False
+    return True
+
+
 def ancestor(api, old, new):
     if old == new:
         return True
@@ -281,8 +304,8 @@ class Host:
                 while time.monotonic() < deadline:
                     pod = self.get("pod", name)
                     statuses = pod.get("status", {}).get("containerStatuses", [])
-                    require(not any(c.get("state", {}).get("running") or c.get("state", {}).get("terminated")
-                                    for c in statuses), "Prefetch command unexpectedly executed")
+                    require(all(prefetch_never_started(c) for c in statuses),
+                            "Prefetch command unexpectedly executed")
                     # No exception messages from CRI are ever exposed. A missing
                     # cache entry is transient while kubelet is still pulling.
                     try:
