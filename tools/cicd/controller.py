@@ -151,10 +151,52 @@ class Host:
                 # Preserve source snapshots; pin only candidate/temporary Pods.
                 require(not spec.get("nodeSelector") and not spec.get("affinity"),
                         "Unsupported scheduling scope")
-                require(len(spec["containers"]) == 1 and not spec.get("initContainers"),
-                        "Unsupported sidecar/init image scope")
+                require(len(spec["containers"]) == 1,
+                        "Unsupported sidecar image scope")
                 require(spec["containers"][0].get("imagePullPolicy", "IfNotPresent") in {"IfNotPresent", "Never"},
                         "Only cached image startup is supported")
+
+        init_evidence = []
+        for app in ("backend", "frontend", "db", "s3"):
+            with checked("preflight", "init-images-" + app):
+                spec = source[app]["spec"]["template"]["spec"]
+                initializers = spec.get("initContainers", [])
+                pod = next(p for p in pods if p["metadata"].get("labels", {}).get("app") == app)
+                statuses = pod["status"].get("initContainerStatuses", [])
+                names = [container["name"] for container in initializers]
+                require(len(set(names)) == len(names), "Duplicate init container")
+                require(len(statuses) == len(names) and
+                        {status["name"] for status in statuses} == set(names),
+                        "Incomplete init status scope")
+                for index, container in enumerate(initializers):
+                    # Native sidecar initializers are not completed one-shot init.
+                    require(not container.get("restartPolicy"), "Unsupported init restart policy")
+                    require(container.get("imagePullPolicy", "IfNotPresent") in {"IfNotPresent", "Never"},
+                            "Unsupported init pull policy")
+                    status = next(s for s in statuses if s["name"] == container["name"])
+                    terminated = status.get("state", {}).get("terminated", {})
+                    require(type(terminated.get("exitCode")) is int and terminated["exitCode"] == 0
+                            and not status.get("state", {}).get("running")
+                            and not status.get("state", {}).get("waiting"),
+                            "Init container did not complete successfully")
+                    reference = container["image"]
+                    require(re.fullmatch(r"[a-z0-9][a-z0-9./:_-]*(?:@sha256:[0-9a-f]{64})?", reference) is not None,
+                            "Unsupported init reference")
+                    immutable = status["imageID"].removeprefix("docker-pullable://")
+                    require(re.fullmatch(r"[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}", immutable) is not None,
+                            "Missing immutable init identity")
+                    cached = cri("inspecti", reference)["status"]
+                    require(immutable in cached.get("repoDigests", []) and
+                            re.fullmatch(r"sha256:[0-9a-f]{64}", cached.get("id", "")) is not None,
+                            "Init cache differs from completed runtime")
+                    # Preserve existing init specs/commands/tags. Prove the tag
+                    # still resolves to the completed immutable image before drain.
+                    filename = "image-init-" + app + "-" + str(index) + ".json"
+                    atomic_json(self.directory / filename, {
+                        "reference": reference, "immutable_reference": immutable, "cri_id": cached["id"],
+                    })
+                    init_evidence.append(filename)
+        atomic_json(self.directory / "init-images.json", {"files": init_evidence})
 
         # source() rejects non-CLI executor: the published runner is not executed
         # in this runtime and must not be pulled into an unrelated Docker daemon.
@@ -289,7 +331,22 @@ class Host:
         return result
 
     def verify_cached_images(self):
-        for path in sorted(self.directory.glob("image-*.json")):
+        # Legacy attempts have six base images and no init inventory. New attempts
+        # durably list every completed init so lost/missing evidence fails closed.
+        expected = {"image-" + label + ".json" for label in (
+            "backend", "frontend", "source-backend", "source-frontend", "source-db", "source-s3",
+        )}
+        inventory = self.directory / "init-images.json"
+        if inventory.exists():
+            initializers = json.loads(inventory.read_text())["files"]
+            require(isinstance(initializers, list) and all(
+                isinstance(name, str) and re.fullmatch(r"image-init-(backend|frontend|db|s3)-[0-9]+[.]json", name)
+                for name in initializers), "Invalid init image inventory")
+            require(len(set(initializers)) == len(initializers), "Duplicate init image evidence")
+            expected.update(initializers)
+        paths = {path.name: path for path in self.directory.glob("image-*.json")}
+        require(set(paths) == expected, "Incomplete image cache evidence")
+        for path in sorted(paths.values()):
             evidence = json.loads(path.read_text())
             inspection = json.loads(run(
                 ["k3s", "crictl", "inspecti", evidence["reference"]], timeout=30,
@@ -298,14 +355,24 @@ class Host:
                     "Invalid CRI config identity")
             require(inspection["id"] == evidence["cri_id"], "Image cache changed")
             if not evidence.get("local_only"):
-                require(evidence["reference"] in inspection["repoDigests"], "Image cache lost exact digest")
-        require(len(list(self.directory.glob("image-*.json"))) == 6, "Incomplete image cache evidence")
+                immutable = evidence.get("immutable_reference", evidence["reference"])
+                require(immutable in inspection["repoDigests"], "Image cache lost exact digest")
 
     def cleanup_prefetch(self):
         self.k("delete", "pods", "-l", "coreteams-release=prefetch",
                "--ignore-not-found=true", "--wait=true", "--timeout=60s", timeout=70)
         self.k("delete", "networkpolicy", "coreteams-release-prefetch",
-               "--ignore-not-found=true", "--wait=true", timeout=60)
+               "--ignore-not-found=true", "--wait=false", timeout=60)
+        # NetworkPolicy RBAC deliberately has no watch. --ignore-not-found
+        # returns empty stdout only for NotFound; auth/API errors still fail closed.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if not self.k("get", "networkpolicy", "coreteams-release-prefetch",
+                          "--ignore-not-found=true", "-o", "name", timeout=min(30, remaining)).strip():
+                return
+            time.sleep(1)
+        raise DeploymentFailure({"stage": "preflight", "check": "prefetch-policy-cleanup", "category": "timeout"})
 
     def k(self, *args, data=None, timeout=60):
         return run([*self.kube, *args], data=data, timeout=timeout)

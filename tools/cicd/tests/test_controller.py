@@ -611,3 +611,127 @@ def test_preparing_cache_failure_never_closes_traffic(system, monkeypatch):
         c.execute(release)
     assert c.state["phase"] == "failed"
     assert not {"close", "stop", "backup", "restore"} & set(record["events"])
+
+
+@pytest.fixture
+def init_image_host(image_host):
+    host, _, source, _, _, _, _, cache = image_host
+    immutable = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+    spec = source["backend"]["spec"]["template"]["spec"]
+    spec["initContainers"] = [
+        {"name": name, "image": "busybox:1.36", "imagePullPolicy": "IfNotPresent",
+         "command": ["sh", "-c", "original-init-command"]}
+        for name in ("fix-perms", "wait-db")
+    ]
+    pods = host.get("pods")["items"]
+    pods[0]["status"]["initContainerStatuses"] = [
+        {"name": name, "imageID": immutable, "ready": False,
+         "state": {"terminated": {"exitCode": 0}}, "containerID": "containerd://" + "a" * 64}
+        for name in ("fix-perms", "wait-db")
+    ]
+    cache["busybox:1.36"] = {"id": "sha256:" + "b" * 64, "repoDigests": [immutable],
+                              "repoTags": ["docker.io/library/busybox:1.36"]}
+    return image_host
+
+
+def test_production_completed_init_images_are_verified_without_execution(init_image_host):
+    host, release, source, refs, resources, commands, _, _ = init_image_host
+    before = copy.deepcopy(source["backend"]["spec"]["template"]["spec"]["initContainers"])
+    host.prefetch(release, source, refs["db"])
+    host.verify_cached_images()
+    assert source["backend"]["spec"]["template"]["spec"]["initContainers"] == before
+    evidence = list(host.directory.glob("image-init-*.json"))
+    assert len(evidence) == 2
+    for path in evidence:
+        data = json.loads(path.read_text())
+        assert data["reference"] == "busybox:1.36"
+        assert data["immutable_reference"].startswith("docker.io/library/busybox@sha256:")
+        assert path.stat().st_mode & 0o777 == 0o600
+    assert len([r for r in resources if r["kind"] == "Pod"]) == 2
+    assert all("initContainers" not in r["spec"] for r in resources if r["kind"] == "Pod")
+    assert all(c[:3] in (["k3s", "crictl", "inspect"], ["k3s", "crictl", "inspecti"]) for c in commands)
+
+
+@pytest.mark.parametrize("failure", ["failed", "running", "missing-status", "tag-drift", "missing-cache", "always", "sidecar"])
+def test_init_image_preflight_fails_closed(init_image_host, failure):
+    host, release, source, refs, resources, _, _, cache = init_image_host
+    statuses = host.get("pods")["items"][0]["status"]["initContainerStatuses"]
+    if failure == "failed":
+        statuses[0]["state"]["terminated"]["exitCode"] = 1
+    elif failure == "running":
+        statuses[0]["state"] = {"running": {}}
+    elif failure == "missing-status":
+        statuses.pop()
+    elif failure == "tag-drift":
+        cache["busybox:1.36"]["repoDigests"] = ["docker.io/library/busybox@sha256:" + "c" * 64]
+    elif failure == "missing-cache":
+        cache.pop("busybox:1.36")
+    else:
+        container = source["backend"]["spec"]["template"]["spec"]["initContainers"][0]
+        container["imagePullPolicy" if failure == "always" else "restartPolicy"] = "Always"
+    with pytest.raises(module.DeploymentFailure) as error:
+        host.prefetch(release, source, refs["db"])
+    assert error.value.details["check"] == "init-images-backend"
+    assert not resources  # no pull or candidate/initializer execution
+
+
+@pytest.mark.parametrize("failure", ["tag-drift", "config-drift", "missing-cache", "missing-evidence"])
+def test_init_evidence_is_rechecked_before_closing(init_image_host, failure):
+    host, release, source, refs, _, _, _, cache = init_image_host
+    host.prefetch(release, source, refs["db"])
+    if failure == "tag-drift":
+        cache["busybox:1.36"]["repoDigests"] = []
+    elif failure == "config-drift":
+        cache["busybox:1.36"]["id"] = "sha256:" + "c" * 64
+    elif failure == "missing-cache":
+        cache.pop("busybox:1.36")
+    else:
+        next(host.directory.glob("image-init-*.json")).unlink()
+    with pytest.raises((ValueError, module.DeploymentFailure)):
+        host.verify_cached_images()
+
+
+def test_legacy_no_init_cache_evidence_remains_supported(image_host):
+    host, release, source, refs, _, _, _, _ = image_host
+    host.prefetch(release, source, refs["db"])
+    (host.directory / "init-images.json").unlink()
+    host.verify_cached_images()
+
+
+def test_prefetch_policy_cleanup_polls_get_without_watch(tmp_path, monkeypatch):
+    host = module.Host({"kubeconfig": "unused"}, tmp_path)
+    calls = []
+    observations = iter((b"networkpolicy.networking.k8s.io/coreteams-release-prefetch\n", b""))
+    def command(*args, **kwargs):
+        calls.append(args)
+        return next(observations) if args[0] == "get" else b""
+    monkeypatch.setattr(host, "k", command)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
+    host.cleanup_prefetch()
+    assert "--wait=false" in calls[1]
+    assert calls[2][0] == calls[3][0] == "get"
+    assert all("--watch" not in args and "watch" not in args for args in calls)
+    assert "--ignore-not-found=true" in calls[2]
+
+
+def test_prefetch_policy_cleanup_timeout_is_bounded(tmp_path, monkeypatch):
+    host = module.Host({"kubeconfig": "unused"}, tmp_path)
+    clock = [0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + 30))
+    monkeypatch.setattr(host, "k", lambda *a, **kw: b"still-present" if a[0] == "get" else b"")
+    with pytest.raises(module.DeploymentFailure) as error:
+        host.cleanup_prefetch()
+    assert error.value.details["category"] == "timeout"
+    assert clock[0] == 60
+
+
+def test_prefetch_policy_cleanup_api_failure_is_not_notfound(tmp_path, monkeypatch):
+    host = module.Host({"kubeconfig": "unused"}, tmp_path)
+    def command(*args, **kwargs):
+        if args[0] == "get":
+            raise module.DeploymentFailure({"category": "exit", "exit_code": 1})
+        return b""
+    monkeypatch.setattr(host, "k", command)
+    with pytest.raises(module.DeploymentFailure):
+        host.cleanup_prefetch()

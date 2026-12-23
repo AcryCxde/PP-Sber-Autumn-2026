@@ -25,8 +25,19 @@ SSH, локальный Docker, ввод SHA, SQL и изменение серв
    Успех — exact `repoDigest` и config ID из `crictl inspecti`, а не `CreateContainerError`;
    CI `image_id` может обозначать manifest, поэтому с CRI config ID не сравнивается.
    Проверяется принадлежность всех четырёх running containers локальному CRI по container ID/Pod UID,
-   один node, отсутствие sidecar/init images и unsupported scheduling. EXECUTOR=runner отклоняется;
-   при CLI published runner не исполняется и не загружается в посторонний runtime.
+   один node, отсутствие sidecars и unsupported scheduling. Завершённые одноразовые initContainers
+   поддерживаются: spec/status должны совпадать по именам, каждый init завершён с exit=0,
+   pull policy IfNotPresent/Never. Для production backend это `fix-perms` и `wait-db`
+   (`busybox:1.36`): текущий tag проверяется через CRI, repoDigests обязан содержать exact
+   immutable imageID успешно завершённого init. Init команды/spec/tag не меняются и при
+   prefetch **не исполняются**; GC завершённого container не требует его `crictl inspect`.
+   На каждый init сохраняется root-only `image-init-<workload>-<index>.json` и общий
+   `init-images.json`: tag/config ID/exact digest повторно проверяются перед closing,
+   потеря cache/evidence или tag drift — отказ без drain. Legacy evidence без init inventory
+   остаётся совместимой с прежним набором шести образов. Native sidecar init (`restartPolicy`),
+   неуспешный/незавершённый init, отсутствующий статус или cache не допускаются.
+   EXECUTOR=runner отклоняется; при CLI published runner не исполняется и не загружается
+   в посторонний runtime.
    DB/source backend/frontend проверяются и закрепляются immutable references для rollback.
    Локально импортированный S3 без repoDigest проверяется по совпадению текущего tag и config ID
    running container, без registry pull; digest-based S3 также поддерживается.
@@ -136,7 +147,10 @@ Submit сообщает общий отказ; конкретный preflight de
    6600с (110мин), workflow — 120мин; по истечении submit отключает только waiter,
    systemd продолжает recovery. Не считать timeout доказательством отказа операции.
 4. RBAC не расширяется: уже имеющиеся namespace-scoped Pod get/list/create/delete и
-   NetworkPolicy create/delete достаточны; чтение Secret/доступ Nodes/cluster-admin не добавляются.
+   NetworkPolicy get/create/delete достаточны; `watch` для NetworkPolicy не нужен:
+   cleanup использует `delete --wait=false` и bounded GET `--ignore-not-found` до отсутствия
+   policy. Ошибки API/авторизации не трактуются как NotFound. Чтение Secret/доступ Nodes/
+   cluster-admin не добавляются.
    CRI — существующий локальный root runtime, проверенный по Pod UID, не Kubernetes Nodes API.
 5. В отдельном namespace проверить cold pull >360с, отсутствие candidate exec, auth failure,
    точные CRI references, ошибку preflight без downtime, cleanup/disconnect/retry/rollback.
