@@ -1270,6 +1270,36 @@ class Controller:
             shutil.rmtree(directory)
 
 
+def controller_active_state():
+    with checked("submit", "show"):
+        active_state = run(
+            ["systemctl", "show", "coreteams-deploy.service", "-p", "ActiveState", "--value"]
+        ).decode().strip()
+        require(active_state in {
+            "inactive", "failed", "activating", "active", "reloading",
+            "deactivating", "maintenance", "refreshing",
+        }, "Unexpected controller ActiveState")
+        return active_state
+
+
+def inactive_controller_loaded():
+    # show also resolves installed, unloaded units: only list-units proves residency.
+    with checked("submit", "list-units"):
+        rows = run([
+            "systemctl", "list-units", "--all", "--full", "--plain", "--no-legend",
+            "--no-pager", "coreteams-deploy.service",
+        ]).decode().splitlines()
+        require(len(rows) <= 1, "Unexpected controller unit enumeration")
+        if not rows:
+            return False
+        # Built-in columns: UNIT LOAD ACTIVE SUB DESCRIPTION (description may contain spaces).
+        columns = rows[0].split(maxsplit=4)
+        require(len(columns) == 5 and columns[:4] == [
+            "coreteams-deploy.service", "loaded", "inactive", "dead",
+        ], "Unexpected controller unit enumeration")
+        return True
+
+
 def submit(config):
     raw = sys.stdin.buffer.read(16385)
     require(len(raw) <= 16384, "Request too large")
@@ -1297,30 +1327,27 @@ def submit(config):
         fcntl.flock(lock, fcntl.LOCK_EX)
         deadline = time.monotonic() + SUBMIT_SECONDS
         while True:
-            with checked("submit", "show"):
-                active_state = run(
-                    [
-                        "systemctl",
-                        "show",
-                        "coreteams-deploy.service",
-                        "-p",
-                        "ActiveState",
-                        "--value",
-                    ]
-                ).decode().strip()
-                require(active_state in {
-                    "inactive", "failed", "activating", "active", "reloading",
-                    "deactivating", "maintenance", "refreshing",
-                }, "Unexpected controller ActiveState")
+            active_state = controller_active_state()
             if active_state in {"inactive", "failed"}:
                 break
             require(time.monotonic() < deadline, "Controller busy; retry from GitHub")
             time.sleep(3)
+        reset_needed = active_state == "failed" or inactive_controller_loaded()
         atomic_json(STATE / "request.json", supplied.to_dict())
-        # Inactive units may be unloaded: reset-failed would fail instead of starting them.
-        if active_state == "failed":
+        # Loaded inactive units retain the start-limit counter and still need reset.
+        if reset_needed:
             with checked("submit", "reset-failed"):
-                run(["systemctl", "reset-failed", "coreteams-deploy.service"])
+                try:
+                    run(["systemctl", "reset-failed", "coreteams-deploy.service"])
+                except DeploymentFailure as error:
+                    # GC may unload an inactive unit after enumeration. Tolerate only
+                    # an ordinary reset exit with fresh idle AND non-resident evidence.
+                    if (active_state != "inactive" or error.details.get("category") != "exit"
+                            or type(error.details.get("exit_code")) is not int
+                            or error.details["exit_code"] <= 0
+                            or controller_active_state() != "inactive"
+                            or inactive_controller_loaded()):
+                        raise
         # A systemd service survives SSH disconnects. Candidate code never runs on the host.
         with checked("submit", "start"), subprocess.Popen(
             ["systemctl", "start", "coreteams-deploy.service"],
