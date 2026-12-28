@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.comparison_recovery import ComparisonEnvelopeFailure, recover_comparison_envelope
 from backend.models import Artifact, ProductRun, Project, ProjectFile, ProjectRun
 from backend.product_facilitation import _unique_object, brief_fields
 from backend.product_research import ResearchSnapshot
@@ -403,6 +404,8 @@ class ComparisonOutput:
     The stream has at most one frame. A nonempty CLI result must independently
     contain a valid frame, semantically identical to the streamed frame if any.
     Invalid final data is never replaced with an earlier valid streamed result.
+    Only exact JSON envelopes are normalized once, locally in this same attempt;
+    every candidate still crosses the original parser and publication barrier.
     """
 
     def __init__(self) -> None:
@@ -428,8 +431,17 @@ class ComparisonOutput:
 
     def resolve(self, final: str = "") -> str:
         final = final.strip()
-        _, streamed = _comparison_output("\n".join(self.parts), required=not bool(final))
-        _, terminal = _comparison_output(final, required=True) if final else ("", None)
+        # No model/team/search reruns: unwrap only complete root-message envelopes.
+        # Never combine fragments to guess JSON or replace a rejected final.
+        try:
+            streamed_text = "\n".join(
+                recover_comparison_envelope(part, marker=COMPARISON_MARKER) for part in self.parts
+            )
+            final_text = recover_comparison_envelope(final, marker=COMPARISON_MARKER) if final else ""
+        except ComparisonEnvelopeFailure:
+            raise ComparisonFailure("bad_frame") from None
+        _, streamed = _comparison_output(streamed_text, required=not bool(final))
+        _, terminal = _comparison_output(final_text, required=True) if final else ("", None)
         if streamed is not None and terminal is not None and streamed != terminal:
             raise ComparisonFailure("conflicting_finals")
         content = terminal if terminal is not None else streamed
