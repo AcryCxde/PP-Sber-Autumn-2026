@@ -147,15 +147,18 @@ def test_recovery_rejection_remains_diagnosed_and_manually_retryable(tmp_path, m
     contract._exercise(tmp_path, monkeypatch, caplog, runtime, 'schema')
 
 
+@pytest.mark.parametrize('runtime', ['cli', 'runner'])
 @pytest.mark.parametrize('shape', ['bare', 'json_fence', 'marked_fence'])
 @pytest.mark.parametrize('equivalent', [True, False])
-def test_cli_recovered_terminal_must_match_stream(tmp_path, monkeypatch, caplog, shape, equivalent):
+def test_recovered_terminal_must_match_stream(tmp_path, monkeypatch, caplog, runtime, shape, equivalent):
     value = {**COMPARISON, 'criteria': [*COMPARISON['criteria'], 'SENSITIVE_MODEL_DATA']}
     other = value if equivalent else {**value, 'recommendedOptionId': 'B'}
     monkeypatch.setattr(contract, 'comparison_case', lambda case: (
         [contract.PROGRESS, envelope('canonical', value)], envelope(shape, other),
     ))
-    contract._exercise(tmp_path, monkeypatch, caplog, 'cli', 'success' if equivalent else 'conflict')
+    # Runner negotiates comparison_result_v1 and carries the mirror separately in
+    # comparison.result; it must apply the same equivalence/publication barrier.
+    contract._exercise(tmp_path, monkeypatch, caplog, runtime, 'success' if equivalent else 'conflict')
 
 
 @pytest.mark.parametrize('runtime', ['cli', 'runner'])

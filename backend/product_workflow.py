@@ -406,6 +406,9 @@ class ComparisonOutput:
     Invalid final data is never replaced with an earlier valid streamed result.
     Only exact JSON envelopes are normalized once, locally in this same attempt;
     every candidate still crosses the original parser and publication barrier.
+    Supported envelopes with invalid content report the parser's specific JSON/
+    schema category, not bad_frame; semantic failures retain their own categories.
+    Unsupported envelopes remain bad_frame. Recovery never suppresses a candidate.
     """
 
     def __init__(self) -> None:

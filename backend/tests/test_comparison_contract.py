@@ -113,10 +113,12 @@ CATEGORIES = {
     'conflict': 'conflicting_finals', 'invalid_final': 'invalid_schema', 'prose_final': 'missing_frame',
     'stale': 'stale_execution', 'unsafe': 'unsafe_execution',
     'object_final': 'bad_frame', 'list_final': 'bad_frame', 'number_final': 'bad_frame',
-    'bare_object': 'bad_frame', 'bare_array': 'bad_frame', 'fenced': 'bad_frame',
+    # CTF-03 unwraps supported envelopes, but never changes their invalid content.
+    # Once unwrapped, schema errors retain the strict parser's specific category.
+    'bare_object': 'invalid_schema', 'bare_array': 'bad_frame', 'fenced': 'invalid_schema',
     'mismarked': 'bad_frame', 'malformed_unmarked': 'bad_frame', 'split_unmarked': 'bad_frame',
-    'ambiguous_terminal': 'bad_frame', 'unbraced_field': 'bad_frame',
-    'ambiguous_prefix': 'bad_frame', 'missing_result': 'missing_frame', 'error_result': 'bad_frame',
+    'ambiguous_terminal': 'invalid_schema', 'unbraced_field': 'bad_frame',
+    'ambiguous_prefix': 'conflicting_finals', 'missing_result': 'missing_frame', 'error_result': 'bad_frame',
     'race_after_rollback': 'unsafe_execution', 'split_field': 'bad_frame', 'yaml': 'missing_frame',
     'inline_object': 'bad_frame', 'inline_field': 'bad_frame', 'inline_array': 'bad_frame', 'inline_fence': 'bad_frame',
 }
