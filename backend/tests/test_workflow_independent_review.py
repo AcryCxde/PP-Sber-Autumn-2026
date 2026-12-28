@@ -209,7 +209,8 @@ def test_runner_trusted_team_refs_and_normalized_observations(tmp_path, monkeypa
     async def accept(session, run_id, returned):
         accepted.append(returned.copy())
     async def complete(session, run_id, output):
-        assert output == 'CORETEAMS_COMPARISON {}'
+        assert output.startswith('CORETEAMS_COMPARISON ')
+        assert json.loads(output.removeprefix('CORETEAMS_COMPARISON ')) == COMPARISON
         assert accepted == ([{'call-a': 'CORETEAMS_CONTRIBUTION ' + json.dumps({
             'findings': ['Supported comparison'], 'sourceIds': []}, ensure_ascii=False)}]
             if bad is None else [{}])
@@ -236,7 +237,7 @@ def test_runner_trusted_team_refs_and_normalized_observations(tmp_path, monkeypa
         events.append(('team.contribution', {'runtimeId': 'other-runtime' if bad == 'wrong_runtime' else 'sdk-session', 'callId': 'call-a',
             'agentName': 'ct-' + 'b' * 24 + '-v1' if bad == 'wrong_agent' else refs[0]['runtimeName'],
             'contribution': {'findings': ['Supported comparison'], 'sourceIds': []}}))
-        return [*events, ('message.created', {'role_id': None, 'text': 'CORETEAMS_COMPARISON {}'}), ('run.completed', {})]
+        return [*events, ('message.created', {'role_id': None, 'text': 'CORETEAMS_COMPARISON ' + json.dumps(COMPARISON)}), ('run.completed', {})]
     runner = FakeRunner(app.state.runner_transport, docker, script)
     with TestClient(app) as client:
         sign_in(client)

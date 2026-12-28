@@ -38,6 +38,7 @@ from backend.models import (
     ProductRun,
     Project,
     ProjectRun,
+    Run,
 )
 from backend.product import parse_cli_question
 from backend.product_facilitation import (
@@ -49,6 +50,8 @@ from backend.product_research import prepare_app_research
 from backend.product_team import observe_runtime_event
 from backend.product_workflow import (
     AnalysisFailure,
+    ComparisonOutput,
+    comparison_failure_message,
     analysis_instruction,
     committed_preparation,
     complete_workflow_phase,
@@ -66,6 +69,7 @@ from backend.public_events import (
 )
 from backend.repository import (
     RunAcceptance,
+    TERMINAL_RUN_STATUSES,
     append_event,
     finalize_run,
     stage_runner_artifact,
@@ -176,6 +180,8 @@ async def run_via_runner(
     workflow_input = None
     runtime_phase: str | None = None
     workflow_output: str | None = None
+    comparison_output = ComparisonOutput()
+    comparison_diagnostic: str | None = None
     workflow_public_events: list[Event] = []
     trusted_agent_refs: list[dict[str, Any]] = []
     contributions = RunnerContributions(set())
@@ -259,8 +265,16 @@ async def run_via_runner(
 
     async def finalize() -> Event:
         async with database.session() as session:
-            assistant_content = "\n\n".join(parts).strip() or None
+            existing = await session.get(Run, run_id) if runtime_phase == "options" else None
+            if existing is not None and existing.status in TERMINAL_RUN_STATUSES:
+                finalization = await finalize_run(
+                    session, run_id, assistant_content=None, status=existing.status,
+                    exit_code=None, session_id=None,
+                )
+                return finalization.terminal_event
+            assistant_content = None if runtime_phase == "options" else "\n\n".join(parts).strip() or None
             final_status, final_error = run_status, error_code
+            diagnostic = comparison_diagnostic
             if runtime_phase is not None and run_status == "completed":
                 try:
                     if runtime_phase == "options":
@@ -273,15 +287,21 @@ async def run_via_runner(
                             # Keep the immutable draft, never turn a failed review into readiness.
                             await session.rollback()
                             await complete_workflow_phase(session, run_id, workflow_output or '')
-                except AnalysisFailure:
+                except AnalysisFailure as error:
                     await session.rollback()
                     final_status, final_error = "failed", "workflow_phase_invalid"
+                    if runtime_phase == "options":
+                        diagnostic = comparison_failure_message(error, attempt_id=run_id, logger=logger)
                 else:
                     if runtime_phase == "result" and workflow_output:
                         workflow_public_events.append(await append_event(
                             session, run_id, message_created_event(workflow_output), commit=False,
                         ))
                         assistant_content = workflow_output
+            if diagnostic:
+                workflow_public_events.append(await append_event(
+                    session, run_id, message_created_event(diagnostic), commit=False,
+                ))
             finalization = await finalize_run(
                 session, run_id,
                 assistant_content=assistant_content,
@@ -295,7 +315,7 @@ async def run_via_runner(
                 commit=runtime_phase is None,
             )
             if runtime_phase is not None:
-                if run_status == "completed" and finalization.status != "completed":
+                if final_status == "completed" and finalization.status != "completed":
                     final_status, final_error = finalization.status, finalization.terminal_event.payload.get("error_code")
                     await session.rollback()
                     workflow_public_events.clear()
@@ -515,6 +535,11 @@ async def run_via_runner(
                     continue  # older runners must not mix child text with the root terminal frame
                 elif kind == "message.created" and payload["text"].strip():
                     parts.append(payload["text"].strip())
+                    if runtime_phase == "options":
+                        progress = comparison_output.add_message(parts[-1])
+                        if progress:
+                            await publish(message_created_event(progress))
+                        continue
                     role = payload.get("role_id")
                     message = message_created_event(parts[-1], role=role if role in PUBLIC_AGENT_ROLES else "claude")
                     if classic_project or preparation_stages is not None or runtime_phase is not None:
@@ -600,7 +625,8 @@ async def run_via_runner(
                     run_status, keep_transport_run, done = "completed", True, True
                 elif kind == "run.completed":
                     if runtime_phase is not None:
-                        workflow_output = "\n".join(parts).strip()
+                        workflow_output = (comparison_output.resolve() if runtime_phase == "options"
+                                           else "\n".join(parts).strip())
                         if runtime_phase == "result" and "CORETEAMS_" in workflow_output:
                             raise AnalysisFailure("Control frame in result phase")
                         parts.clear()
@@ -779,8 +805,10 @@ async def run_via_runner(
                 )
                 session.add(relation)
                 await session.commit()
-    except AnalysisFailure:
+    except AnalysisFailure as error:
         run_status, error_code = "failed", "workflow_phase_invalid" if runtime_phase is not None else "preliminary_analysis_failed"
+        if runtime_phase == "options":
+            comparison_diagnostic = comparison_failure_message(error, attempt_id=run_id, logger=logger)
     except (RunnerRunError, ContainerError) as error:
         run_status, error_code = "failed", str(error)
     except TransportError as error:

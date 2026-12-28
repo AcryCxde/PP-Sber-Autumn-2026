@@ -271,6 +271,9 @@ def parse_event(raw: str) -> list[NormalizedEvent]:
             permission_denials=event.get("permission_denials", []),
             subagent_stats=event.get("subagent_stats", {}),
         )
+        parent = event.get("parent_tool_use_id")
+        if isinstance(parent, str) and parent:
+            result["parent_tool_use_id"] = parent
         http_status = event.get("api_error_status")
         if isinstance(http_status, int) and 400 <= http_status < 600:
             result["api_error_status"] = http_status

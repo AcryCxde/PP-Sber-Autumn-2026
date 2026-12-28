@@ -71,6 +71,7 @@ from backend.workflow_review_runtime import (
 from backend.product_workflow import (
     AnalysisFailure, analysis_instruction, committed_preparation, complete_workflow_phase,
     phase_instruction, planning_instruction, save_analysis, split_analysis, workflow_runtime_context,
+    ComparisonFailure, ComparisonOutput, comparison_failure_message,
 )
 from backend.runner_executor import run_via_runner
 from backend.runner_transport import RunnerTransport
@@ -720,6 +721,8 @@ async def execute_cli_run(
     workflow_input = None
     runtime_phase: str | None = None
     workflow_output: str | None = None
+    comparison_output = ComparisonOutput()
+    comparison_diagnostic: str | None = None
     workflow_public_events: list[Event] = []
     trusted_agents: dict[str, dict[str, Any]] = {}
     returned_contributions: dict[str, str] = {}
@@ -926,7 +929,15 @@ async def execute_cli_run(
 
     async def finalize_and_store_terminal() -> Event:
         assistant_content = "\n\n".join(assistant_parts).strip()
+        diagnostic = comparison_diagnostic
         async with app_state.database.session() as session:
+            existing = await session.get(Run, run_id) if runtime_phase == "options" else None
+            if existing is not None and existing.status in TERMINAL_RUN_STATUSES:
+                finalization = await finalize_run(
+                    session, run_id, assistant_content=None, status=existing.status,
+                    exit_code=exit_code, session_id=observed_session_id,
+                )
+                return finalization.terminal_event
             if failed_model is not None and session.get_bind().dialect.name == "sqlite":
                 await session.execute(text("BEGIN IMMEDIATE"))
             if runtime_phase is not None and run_status == "completed":
@@ -941,9 +952,11 @@ async def execute_cli_run(
                             # Keep the durable draft when independent review is incomplete.
                             await session.rollback()
                             await complete_workflow_phase(session, run_id, workflow_output or "")
-                except AnalysisFailure:
+                except AnalysisFailure as error:
                     await session.rollback()
                     final_status, final_error = "failed", "workflow_phase_invalid"
+                    if runtime_phase == "options":
+                        diagnostic = comparison_failure_message(error, attempt_id=run_id, logger=logger)
                 else:
                     final_status, final_error = run_status, error_code
                     if runtime_phase == "result" and workflow_output:
@@ -953,6 +966,10 @@ async def execute_cli_run(
                         assistant_content = workflow_output
             else:
                 final_status, final_error = run_status, error_code
+            if diagnostic:
+                workflow_public_events.append(await append_event(
+                    session, run_id, message_created_event(diagnostic), commit=False,
+                ))
             finalization = await finalize_run(
                 session,
                 run_id,
@@ -967,7 +984,7 @@ async def execute_cli_run(
                 commit=failed_model is None and runtime_phase is None,
             )
             if runtime_phase is not None:
-                if run_status == "completed" and finalization.status != "completed":
+                if final_status == "completed" and finalization.status != "completed":
                     # Confirmation/session checks can downgrade the terminal. Roll
                     # back the phase projection and its public message with it.
                     final_status, final_error = finalization.status, finalization.terminal_event.payload.get("error_code")
@@ -1206,11 +1223,19 @@ async def execute_cli_run(
                             continue
                         content_part = str(event_data["content"])
                         assistant_parts.append(content_part)
+                        if runtime_phase == "options":
+                            progress = comparison_output.add_message(content_part)
+                            if progress:
+                                await publish_event(message_created_event(progress))
                         if not (implementer_cli or project_cli or runtime_phase is not None):
                             await publish_event(message_created_event(content_part))
                         continue
 
                     if event_type == "result":
+                        if runtime_phase is not None and event_data.get("parent_tool_use_id"):
+                            continue
+                        if runtime_phase == "options" and has_result:
+                            raise ComparisonFailure("conflicting_finals")
                         result_event = event_data
                         has_result = True
                         session_id = event_data.get("session_id")
@@ -1290,10 +1315,13 @@ async def execute_cli_run(
             elif exit_code == 0 and not result_is_error:
                 run_status = "completed"
                 if runtime_phase is not None:
+                    if runtime_phase == "options" and result_text is not None and not isinstance(result_text, str):
+                        raise ComparisonFailure("bad_frame")
                     streamed = "\n".join(assistant_parts).strip()
                     final_text = result_text.strip() if isinstance(result_text, str) else ""
-                    workflow_output = final_text or streamed
-                    if (denied_question or runtime_phase != "result" and streamed and final_text and streamed != final_text
+                    workflow_output = (comparison_output.resolve(final_text) if runtime_phase == "options"
+                                       else final_text or streamed)
+                    if (denied_question or runtime_phase not in {"result", "options"} and streamed and final_text and streamed != final_text
                             or runtime_phase == "result" and any("CORETEAMS_" in value for value in (streamed, final_text))):
                         raise AnalysisFailure("Conflicting workflow terminal output")
                     if runtime_phase != "result":
@@ -1447,8 +1475,10 @@ async def execute_cli_run(
                         )
                     ) or "claude_cli_failed"
             break
-    except AnalysisFailure:
+    except AnalysisFailure as error:
         run_status, error_code = "failed", "workflow_phase_invalid" if runtime_phase is not None else "preliminary_analysis_failed"
+        if runtime_phase == "options":
+            comparison_diagnostic = comparison_failure_message(error, attempt_id=run_id, logger=logger)
     except WorkspaceError:
         run_status = "failed"
         error_code = (

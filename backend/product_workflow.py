@@ -292,6 +292,123 @@ class ComparisonContent(BaseModel):
         return AnalysisContent.meaningful(values)
 
 
+COMPARISON_MARKER = "CORETEAMS_COMPARISON"
+COMPARISON_FAILURE_MESSAGES = {
+    "missing_frame": "Фасилитатор не передал итоговый блок сравнения.",
+    "bad_frame": "Итоговый блок сравнения имеет неверный формат.",
+    "invalid_json": "Итоговый блок сравнения содержит некорректный JSON.",
+    "duplicate_key": "В итоговом блоке сравнения повторяются поля JSON.",
+    "invalid_schema": "Итоговое сравнение не соответствует обязательной схеме.",
+    "conflicting_finals": "Получены разные итоговые сравнения; результат не сохранён.",
+    "unknown_source": "Сравнение ссылается на неподтверждённый источник.",
+    "invalid_recommendation": "Рекомендация не указывает на допустимый вариант.",
+    "duplicate_option": "В сравнении повторяются идентификаторы вариантов.",
+    "stale_execution": "Это сравнение относится к уже изменённому этапу.",
+    "unsafe_execution": "Сравнение не прошло проверку безопасного выполнения этапа.",
+}
+
+
+class ComparisonFailure(AnalysisFailure):
+    """Only a fixed category may cross the diagnostics boundary, never model text."""
+
+    def __init__(self, category: str):
+        if category not in COMPARISON_FAILURE_MESSAGES:
+            raise ValueError("Unknown comparison failure category")
+        self.category = category
+        super().__init__(category)
+
+
+def comparison_failure_message(error: AnalysisFailure, *, attempt_id: str, logger: Any) -> str:
+    category = error.category if isinstance(error, ComparisonFailure) else "unsafe_execution"
+    logger.warning("Workflow phase rejected phase=options attempt_id=%s category=%s", attempt_id, category)
+    return COMPARISON_FAILURE_MESSAGES[category]
+
+
+def _comparison_output(output: str, *, required: bool) -> tuple[str, ComparisonContent | None]:
+    text = output.strip()
+    if len(text) > 128000:
+        raise ComparisonFailure("bad_frame")
+    if "CORETEAMS_" not in text:
+        if required:
+            raise ComparisonFailure("missing_frame")
+        return text, None
+    prefix, marker, payload = text.partition(COMPARISON_MARKER)
+    if len(prefix) > 64000 or len(marker + payload) > 64000:
+        raise ComparisonFailure("bad_frame")
+    if text.count(COMPARISON_MARKER) > 1:
+        raise ComparisonFailure("conflicting_finals")
+    if (not marker or text.count("CORETEAMS_") != 1 or prefix and not prefix.endswith("\n")
+            or not payload.startswith(" ")):
+        raise ComparisonFailure("bad_frame")
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ComparisonFailure("duplicate_key")
+            result[key] = value
+        return result
+
+    try:
+        data = json.loads(payload, object_pairs_hook=unique_object)
+    except ComparisonFailure:
+        raise
+    except (ValueError, RecursionError):
+        raise ComparisonFailure("invalid_json") from None
+    try:
+        content = ComparisonContent.model_validate(data)
+    except ValidationError:
+        raise ComparisonFailure("invalid_schema") from None
+    return prefix.strip(), content
+
+
+class ComparisonOutput:
+    """Fold trusted root messages only; child evidence must never enter this fold.
+
+    The stream has at most one frame. A nonempty CLI result must independently
+    contain a valid frame, semantically identical to the streamed frame if any.
+    Invalid final data is never replaced with an earlier valid streamed result.
+    """
+
+    def __init__(self) -> None:
+        self.parts: list[str] = []
+        self.frame_started = False
+        self.size = 0
+
+    def add_message(self, text: str) -> str | None:
+        self.size += len(text) + 1
+        if self.size > 128000:
+            raise ComparisonFailure("bad_frame")
+        self.parts.append(text)
+        if self.frame_started:
+            return None
+        if "CORETEAMS_" not in text:
+            return text.strip() or None
+        self.frame_started = True
+        prefix, _, _ = text.partition("CORETEAMS_")
+        return prefix.strip() if prefix.endswith("\n") and prefix.strip() else None
+
+    def resolve(self, final: str = "") -> str:
+        _, streamed = _comparison_output("\n".join(self.parts), required=not bool(final))
+        _, terminal = _comparison_output(final, required=True) if final else ("", None)
+        if streamed is not None and terminal is not None and streamed != terminal:
+            raise ComparisonFailure("conflicting_finals")
+        content = terminal if terminal is not None else streamed
+        if content is None:
+            raise ComparisonFailure("missing_frame")
+        return COMPARISON_MARKER + " " + json.dumps(content.model_dump(), ensure_ascii=False, separators=(",", ":"))
+
+
+def validate_comparison(content: ComparisonContent, known_sources: set[str]) -> None:
+    if len({item.id for item in content.options}) != len(content.options):
+        raise ComparisonFailure("duplicate_option")
+    eligible_ids = {item.id for item in content.options if item.eligible}
+    if not (content.recommendedOptionId in eligible_ids if eligible_ids else content.recommendedOptionId is None):
+        raise ComparisonFailure("invalid_recommendation")
+    if not set(content.sourceIds) <= known_sources:
+        raise ComparisonFailure("unknown_source")
+
+
 class AdditionalContent(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
@@ -372,7 +489,8 @@ def phase_instruction(phase: str, snapshot: Mapping[str, Any]) -> str:
         rule = (
             "Сравни реальные альтернативы по единым критериям на основании сохранённого разбора. "
             "Неприменимые варианты исключи с причиной, допустимый единственный вариант требует выбора. "
-            "Не создавай итоговые файлы. Верни только терминальную строку CORETEAMS_COMPARISON "
+            "Не создавай итоговые файлы. Можно сообщить краткий прогресс отдельным корневым сообщением "
+            "без служебных маркеров. Затем верни ровно один итоговый блок CORETEAMS_COMPARISON "
             '{"criteria":["Критерий"],"options":[{"id":"A","title":"Название","summary":"Вывод",'
             '"eligible":true,"reason":"Основание допустимости","tradeoffs":[]}],'
             '"recommendedOptionId":"A","sourceIds":[]}. '
@@ -499,10 +617,14 @@ async def complete_workflow_phase(session: AsyncSession, technical_run_id: str, 
     if any(item.get("runId") == product.id and item.get("type") == "phase_completed" for item in state.history):
         return
     if state.activeRunId != product.id or product.workflow_input is None:
+        if product.workflow_phase == "options":
+            raise ComparisonFailure("stale_execution")
         raise AnalysisFailure("Stale execution phase")
     phase = product.workflow_phase
     if state.phase != {"understand": "understanding_running", "options": "options_running", "result": "result_running",
                        "additional": "additional_running"}[phase]:
+        if phase == "options":
+            raise ComparisonFailure("stale_execution")
         raise AnalysisFailure("Unexpected execution phase")
     known = set(product.workflow_input.get("sourceIds", []))
     if phase == "understand":
@@ -512,13 +634,8 @@ async def complete_workflow_phase(session: AsyncSession, technical_run_id: str, 
         state.understanding = {**content.model_dump(), "id": str(uuid4()), "runId": product.id}
         state.phase, state.nextAction = "understanding_ready", "start_work"
     elif phase == "options":
-        content = _phase_content(output, "CORETEAMS_COMPARISON", ComparisonContent)
-        options = {item.id: item for item in content.options}
-        eligible_ids = {item.id for item in content.options if item.eligible}
-        recommendation_valid = (content.recommendedOptionId in eligible_ids if eligible_ids
-                                else content.recommendedOptionId is None)
-        if (len(options) != len(content.options) or not recommendation_valid or not set(content.sourceIds) <= known):
-            raise AnalysisFailure("Invalid option or source")
+        _, content = _comparison_output(output, required=True)
+        validate_comparison(content, known)
         state.optionsVersion += 1
         state.comparison = {**content.model_dump(), "id": str(uuid4()), "version": state.optionsVersion,
                             "runId": product.id, "technicalRunId": technical_run_id}
