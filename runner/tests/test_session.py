@@ -18,6 +18,7 @@ from claude_agent_sdk import (
     PermissionResultDeny,
     PreToolUseHookInput,
     ResultMessage,
+    SystemMessage,
     TextBlock,
     ToolPermissionContext,
 )
@@ -203,6 +204,26 @@ async def test_turn_is_logged_and_stop_exits_zero(env: Env) -> None:
     assert state.open_turn is None
     assert state.last_sha == SHA
     assert state.session_id == "s1"
+
+
+async def test_background_result_only_marks_actual_comparison_terminal(env: Env) -> None:
+    client = FakeClient([
+        SystemMessage(
+            subtype="task_started", data={"task_id": "background", "is_backgrounded": True}
+        ),
+        result(),
+        SystemMessage(subtype="task_notification", data={"task_id": "background"}),
+        result(),
+    ])
+    put(env.inbox_dir, {"id": "comparison", "kind": "message", "text": "compare",
+                        "tool_policy": "read_only_business", "comparison_result": True})
+    run = asyncio.create_task(env.session.run(client))
+    await env.wait_kind(EventKind.TURN_COMPLETED)
+    put(env.inbox_dir, {"id": "stop", "kind": "stop"})
+    assert await run is Exit.STOPPED
+    results = [e["payload"] for e in env.events_of("sdk") if e["payload"].get("type") == "result"]
+    assert [r["comparison_terminal"] for r in results] == [False, True]
+    assert len(env.commit.turns) == 1
 
 
 async def test_sdk_stream_end_is_crash(env: Env) -> None:

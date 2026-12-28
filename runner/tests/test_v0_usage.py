@@ -23,7 +23,8 @@ def started() -> dict[str, JsonValue]:
 
 
 def result_row(seq: int, **fields: JsonValue) -> dict[str, JsonValue]:
-    return row(seq, "sdk", {"type": "result", "subtype": "success", "is_error": False, **fields})
+    return row(seq, "sdk", {"type": "result", "subtype": "success", "is_error": False,
+                            "comparison_terminal": True, **fields})
 
 
 def types(drafts: list[Draft]) -> list[str]:
@@ -96,6 +97,58 @@ def test_usage_precedes_run_failed_after_error_result() -> None:
 def test_late_result_after_terminal_event_is_not_published() -> None:
     drafts = rows(started(), row(2, "turn_completed", {}), result_row(3, num_turns=1))
     assert types(drafts) == ["run.started", "run.completed"]
+
+
+def test_comparison_result_is_opt_in_root_only_and_stable() -> None:
+    start = row(1, "turn_started", {"comparison_result": True})
+    root = result_row(3, result="CORETEAMS_COMPARISON {}")
+    child = result_row(2, parent_tool_use_id="child", result="PRIVATE_CHILD")
+    transcript = (start, child, root, row(4, "turn_completed", {}))
+    drafts = rows(*transcript)
+    assert types(drafts) == [
+        "run.started", "usage.reported", "usage.reported", "comparison.result", "run.completed"
+    ]
+    assert drafts[1].payload == USAGE_NULL  # child accounting matches the diagnostic fold
+    assert drafts[3].payload == {"text": "CORETEAMS_COMPARISON {}", "invalid": False}
+    assert rows(*transcript) == drafts
+    assert "PRIVATE_CHILD" not in str(drafts)
+    assert types(rows(started(), root)) == ["run.started", "usage.reported"]
+    ordinary_child = rows(started(), child)
+    assert types(ordinary_child) == ["run.started", "usage.reported"]
+    assert "PRIVATE_CHILD" not in str(ordinary_child)
+    late = rows(start, row(2, "turn_completed", {}), root)
+    assert types(late) == ["run.started", "run.completed"]
+
+
+@pytest.mark.parametrize("fields", [
+    {"result": {}}, {"result": []}, {"result": 3}, {"result": True},
+    {"result": "x" * 128001}, {"result": "PRIVATE", "is_error": True},
+    {"result": "PRIVATE", "subtype": "error_max_turns"},
+])
+def test_invalid_comparison_result_carries_no_raw_value(fields: dict[str, JsonValue]) -> None:
+    drafts = rows(row(1, "turn_started", {"comparison_result": True}), result_row(2, **fields))
+    assert drafts[-1].payload == {"text": None, "invalid": True}
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_successful_empty_comparison_terminal_is_still_seen(value: JsonValue) -> None:
+    drafts = rows(row(1, "turn_started", {"comparison_result": True}), result_row(2, result=value))
+    assert drafts[-1].payload == {"text": value, "invalid": False}
+
+
+def test_intermediate_root_result_reports_usage_but_not_terminal_evidence() -> None:
+    drafts = rows(row(1, "turn_started", {"comparison_result": True}),
+                  result_row(2, comparison_terminal=False, result="INTERMEDIATE"),
+                  result_row(3, result="FINAL"))
+    assert types(drafts).count("usage.reported") == 2
+    assert [d.payload for d in drafts if d.type is EventType.COMPARISON_RESULT] == [
+        {"text": "FINAL", "invalid": False}
+    ]
+
+
+def test_duplicate_root_results_are_not_silently_discarded() -> None:
+    drafts = rows(row(1, "turn_started", {"comparison_result": True}), result_row(2), result_row(3))
+    assert types(drafts).count("comparison.result") == 2
 
 
 def test_internal_result_fields_stay_out_of_usage() -> None:

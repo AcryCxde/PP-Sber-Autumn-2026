@@ -68,6 +68,26 @@ def test_trusted_roster_not_replayed_to_business_capable_runner_without_registry
                 ws.receive_json()
 
 
+@pytest.mark.parametrize('capable', [False, True])
+def test_queued_comparison_result_requires_capability_on_reconnect(tmp_path, capable):
+    transport = RunnerTransport(tmp_path / 'transport.db')
+    command = transport.message('p1', 'options', 'options', 'compare',
+        tool_policy='read_only_business', comparison_result=True)
+    app = create_runner_app(transport, {'p1': 'test-token-p1'})
+    with TestClient(app) as client:
+        with client.websocket_connect('/v1/runner', headers={'Authorization': 'Bearer test-token-p1'}) as ws:
+            ws.send_json({'v': 1, 'type': 'hello', 'project_id': 'p1', 'runner_version': 'test',
+                'last_seq': 0, 'session_id': None, 'capabilities': {
+                    'read_only_business_v1': True, 'comparison_result_v1': capable}})
+            assert ws.receive_json()['type'] == 'welcome'
+            if capable:
+                assert ws.receive_json() == command
+            else:
+                with pytest.raises(WebSocketDisconnect):
+                    ws.receive_json()
+    assert transport.commands('p1') == [command]
+
+
 @pytest.mark.parametrize("domain_capable", [False, True])
 def test_named_specialist_replay_requires_its_specific_capability(tmp_path, domain_capable):
     from backend.product_team import TeamState, request_agent

@@ -186,6 +186,8 @@ class RunnerBridge:
                             or any("domain" in agent for agent in agents)
                             and not self.supports(project, "trusted_team_domains_v1")):
                         raise TransportError("runner_team_unavailable")
+                    if command.get("comparison_result") is True and not self.supports(project, "comparison_result_v1"):
+                        raise TransportError("runner_preparation_unavailable")
                     if required is not None and not self.supports(project, required):
                         # Replayed queued commands must not reach an older binary
                         # after reconnect, even if admission saw a capable runner.

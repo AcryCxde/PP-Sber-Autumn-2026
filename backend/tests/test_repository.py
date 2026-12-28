@@ -79,6 +79,68 @@ async def test_request_lifecycle_is_persisted(tmp_path) -> None:
         await database.dispose()
 
 
+@pytest.mark.parametrize('rollback', [False, True])
+async def test_diagnostic_finalization_rechecks_terminal_after_stale_read_or_rollback(tmp_path, rollback) -> None:
+    database = Database(database_url(tmp_path / 'diagnostic-race.db'))
+    await database.create_schema()
+    try:
+        async with database.session() as session:
+            created = await create_request(session, 'request')
+        async with database.session() as stale:
+            await stale.get(Run, created.run_id)
+            if rollback:
+                await stale.rollback()
+            async with database.session() as winner:
+                first = await finalize_run(winner, created.run_id, assistant_content=None,
+                    status='failed', exit_code=None, error_code='workflow_phase_invalid', diagnostic='safe diagnostic')
+            repeated = await finalize_run(stale, created.run_id, assistant_content='must not persist',
+                status='failed', exit_code=None, error_code='workflow_phase_invalid', diagnostic='duplicate diagnostic')
+            assert repeated.terminal_event.id == first.terminal_event.id
+            assert repeated.diagnostic_event is None
+        async with database.session() as session:
+            events = list(await session.scalars(select(Event).where(Event.run_id == created.run_id).order_by(Event.seq)))
+            assert [e.type for e in events][-2:] == ['message.created', 'run.failed']
+            assert sum(e.type == 'message.created' for e in events) == 1
+            assert 'duplicate diagnostic' not in str([e.payload for e in events])
+    finally:
+        await database.dispose()
+
+
+async def test_postgres_diagnostic_finalizer_waits_conversation_before_run(tmp_path) -> None:
+    database = Database(database_url(tmp_path / 'diagnostic-locks.db'))
+    if database.engine.dialect.name != 'postgresql':
+        await database.dispose()
+        pytest.skip('row lock ordering requires PostgreSQL')
+    await database.create_schema()
+    contender = None
+    try:
+        async with database.session() as session:
+            created = await create_request(session, 'request')
+        async def rejected():
+            async with database.session() as session:
+                return await finalize_run(session, created.run_id, assistant_content=None,
+                    status='failed', exit_code=None, error_code='workflow_phase_invalid', diagnostic='safe diagnostic')
+        async with database.session() as winner:
+            await winner.scalar(select(Conversation).where(Conversation.id == created.conversation_id).with_for_update())
+            contender = asyncio.create_task(rejected())
+            # Contender must wait on Conversation, not hold Run while waiting.
+            await asyncio.sleep(.1)
+            assert not contender.done()
+            first = await asyncio.wait_for(finalize_run(winner, created.run_id, assistant_content=None,
+                status='failed', exit_code=None, error_code='workflow_phase_invalid'), timeout=3)
+        repeated = await asyncio.wait_for(contender, timeout=3)
+        assert repeated.terminal_event.id == first.terminal_event.id
+        assert repeated.diagnostic_event is None
+        async with database.session() as session:
+            events = list(await session.scalars(select(Event).where(Event.run_id == created.run_id)))
+            assert not any(e.type == 'message.created' for e in events)
+            assert sum(e.type == 'run.failed' for e in events) == 1
+    finally:
+        if contender is not None and not contender.done():
+            contender.cancel()
+        await database.dispose()
+
+
 async def test_multiple_runs_share_conversation_and_resume_session(tmp_path) -> None:
     database = Database(database_url(tmp_path / "multi-turn.db"))
     await database.create_schema()

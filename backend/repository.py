@@ -23,6 +23,7 @@ from backend.public_events import (
     context_reset_event,
     run_accepted_event,
     run_started_event,
+    message_created_event,
     validate_public_event_data,
 )
 
@@ -74,6 +75,7 @@ class RunFinalization:
     terminal_event: Event
     context_state: str
     status: str
+    diagnostic_event: Event | None = None
 
 
 @dataclass(frozen=True)
@@ -627,6 +629,7 @@ async def finalize_run(
     turns: int | None = None,
     error: str | None = None,
     error_code: str | None = None,
+    diagnostic: str | None = None,
     commit: bool = True,
     execution_phase: ExecutionPhase = ExecutionPhase.EXECUTOR_STARTED,
 ) -> RunFinalization:
@@ -694,6 +697,14 @@ async def finalize_run(
         session.add(assistant_message)
         await session.flush()
 
+    # This append belongs to the terminal transaction: after the locked status
+    # check, before terminal, with Conversation → Run locks held until commit.
+    diagnostic_event = None
+    if diagnostic:
+        diagnostic_event = await _append_event_in_transaction(
+            session, run.id, message_created_event(diagnostic),
+        )
+
     now = datetime.now(UTC)
     run.status = status
     run.completed_at = now
@@ -741,6 +752,7 @@ async def finalize_run(
         terminal_event=terminal_event,
         context_state=conversation.context_state,
         status=run.status,
+        diagnostic_event=diagnostic_event,
     )
 
 

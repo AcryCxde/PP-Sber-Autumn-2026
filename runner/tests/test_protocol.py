@@ -1,5 +1,7 @@
 import pytest
 
+from ctrunner.gateway import command_to_raw
+from ctrunner.prompt import turn_started_payload
 from ctrunner.protocol import (
     MAX_INPUT_FILES,
     MAX_INPUT_PATH_LEN,
@@ -18,6 +20,23 @@ from ctrunner.state import OpenTurn, PersistedState, parse_state, to_json
 def test_parse_message() -> None:
     raw = {"id": "c1", "kind": "message", "text": "привет"}
     assert parse_command(raw) == MessageCmd("c1", "привет")
+
+
+def test_comparison_result_opt_in_survives_all_command_boundaries() -> None:
+    cmd = MessageCmd(
+        "comparison", "compare", tool_policy="read_only_business", comparison_result=True
+    )
+    state = PersistedState(None, OpenTurn(cmd.id, cmd), None, 0, (cmd,))
+    assert parse_state(to_json(state)) == state
+    assert parse_command(command_to_raw(cmd)) == cmd
+    assert turn_started_payload("prompt", cmd)["comparison_result"] is True
+    assert "comparison_result" not in turn_started_payload("prompt", MessageCmd("normal", "normal"))
+    for value in (None, 1, "true", {}):
+        with pytest.raises(ProtocolError):
+            parse_command({"id": "bad", "kind": "message", "text": "x",
+                           "tool_policy": "read_only_business", "comparison_result": value})
+    with pytest.raises(ProtocolError):
+        MessageCmd("bad", "x", comparison_result=True)
 
 
 def test_read_only_preparation_is_strict_and_survives_state_roundtrip() -> None:

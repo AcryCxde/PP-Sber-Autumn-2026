@@ -97,7 +97,7 @@ def hello_message(
                          "preliminary_analysis_frames_v1": True,
                          "separated_preparation_v1": True,
                          "read_only_business_v1": True, "write_business_v1": True,
-                         "independent_review_v1": True,
+                         "independent_review_v1": True, "comparison_result_v1": True,
                          "trusted_team_v1": True, "trusted_team_domains_v1": True},
     }  # fmt: skip
 
@@ -182,11 +182,13 @@ class JournalFeed:
         return out
 
 
-def command_to_raw(cmd: Command) -> dict[str, JsonValue]:
+def command_to_raw(cmd: Command) -> dict[str, JsonValue]:  # noqa: PLR0912 — command variants
     """Проверенная команда → файл inbox: лишние поля конверта и мусор отбрасываются."""
     match cmd:
         case MessageCmd():
             raw: dict[str, JsonValue] = {"id": cmd.id, "kind": "message", "text": cmd.text}
+            if cmd.comparison_result:
+                raw["comparison_result"] = True
             if cmd.roles:
                 raw["roles"] = list(cmd.roles)
             if cmd.stage is not None:
