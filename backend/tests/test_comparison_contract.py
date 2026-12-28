@@ -51,7 +51,9 @@ def comparison_case(case):
     if case == 'yaml':
         return [PROGRESS, 'private_unexpected_field: SENSITIVE_MODEL_DATA\noptions:\n- id: A'], ''
     if case == 'ordinary_progress':
-        return [PROGRESS, 'Сравниваю варианты для CoreTeams', 'Проверяю тариф [Стандарт]', text], text
+        return [PROGRESS, 'Сравниваю варианты для CoreTeams', 'Проверяю тариф [Стандарт]',
+                'Статус: проверяю источники', 'Прогресс: сравниваю варианты',
+                'Status: checking sources', 'Progress: comparing options', text], text
     if case in {'bare_object', 'bare_array', 'fenced', 'mismarked', 'malformed_unmarked', 'split_unmarked', 'ambiguous_prefix', 'ambiguous_terminal', 'unbraced_field'}:
         raw = '{"private_unexpected_field":"SENSITIVE_MODEL_DATA"}'
         if case == 'unbraced_field':
@@ -350,6 +352,16 @@ def _exercise(tmp_path, monkeypatch, caplog, runtime, case):
 def test_comparison_fold_limits_and_semantic_equality():
     fold = ComparisonOutput()
     assert fold.add_message(PROGRESS) == PROGRESS
+    for narration in ('Статус: проверяю источники', 'Прогресс: сравниваю варианты',
+                      'Status: checking sources', 'Progress: comparing options'):
+        assert fold.add_message(narration) == narration
+    for structured in ('Unknown: checking sources', 'Статус: {"private": "secret"}',
+                       'Status: private_unexpected_field: secret', 'Progress: ["secret"]',
+                       'Статус: "secret"', 'Status: true', 'Status:\nprivate: secret'):
+        candidate = ComparisonOutput()
+        assert candidate.add_message(structured) is None
+        with pytest.raises(ComparisonFailure):
+            candidate.resolve(frame())
     fold.add_message(frame())
     assert json.loads(fold.resolve(frame(indent=2, sort_keys=True))[len(MARKER):]) == COMPARISON
     with pytest.raises(ComparisonFailure, match='bad_frame'):

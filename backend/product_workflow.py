@@ -369,10 +369,16 @@ def _comparison_output(output: str, *, required: bool) -> tuple[str, ComparisonC
 
 def _structured_comparison_text(text: str) -> bool:
     """Recognize structured candidates, not ordinary product names/bracket labels."""
-    return bool(re.search(
-        r'(?im)^\s*(?:[{}\[\]]|```|~~~|CORETEAMS?[_ -]+[A-Z_]+\b|'
-        r'["\u201c]|:|(?:-\s*)?[\w.-]+\s*:)', text,
-    ))
+    for line in text.splitlines():
+        narration = re.fullmatch(r'\s*(?:Статус|Прогресс|Status|Progress)\s*:\s*(.+)', line, re.IGNORECASE)
+        if narration and re.fullmatch(r'[^\W\d_]+(?:[ -][^\W\d_]+)+[.!…]?', narration[1]):
+            continue  # explicit narration labels, never arbitrary keys or structured values
+        if re.search(
+            r'(?i)^\s*(?:[{}\[\]]|```|~~~|CORETEAMS?[_ -]+[A-Z_]+\b|'
+            r'["\u201c]|:|(?:-\s*)?[\w.-]+\s*:)', line,
+        ):
+            return True
+    return False
 
 
 def _comparison_progress(text: str) -> str | None:
