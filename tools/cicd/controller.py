@@ -1296,22 +1296,33 @@ def submit(config):
     with (STATE / "submit.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         deadline = time.monotonic() + SUBMIT_SECONDS
-        while run(
-            [
-                "systemctl",
-                "show",
-                "coreteams-deploy.service",
-                "-p",
-                "ActiveState",
-                "--value",
-            ]
-        ).decode().strip() in {"activating", "active", "reloading", "deactivating"}:
+        while True:
+            with checked("submit", "show"):
+                active_state = run(
+                    [
+                        "systemctl",
+                        "show",
+                        "coreteams-deploy.service",
+                        "-p",
+                        "ActiveState",
+                        "--value",
+                    ]
+                ).decode().strip()
+                require(active_state in {
+                    "inactive", "failed", "activating", "active", "reloading",
+                    "deactivating", "maintenance", "refreshing",
+                }, "Unexpected controller ActiveState")
+            if active_state in {"inactive", "failed"}:
+                break
             require(time.monotonic() < deadline, "Controller busy; retry from GitHub")
             time.sleep(3)
         atomic_json(STATE / "request.json", supplied.to_dict())
+        # Inactive units may be unloaded: reset-failed would fail instead of starting them.
+        if active_state == "failed":
+            with checked("submit", "reset-failed"):
+                run(["systemctl", "reset-failed", "coreteams-deploy.service"])
         # A systemd service survives SSH disconnects. Candidate code never runs on the host.
-        run(["systemctl", "reset-failed", "coreteams-deploy.service"])
-        with subprocess.Popen(
+        with checked("submit", "start"), subprocess.Popen(
             ["systemctl", "start", "coreteams-deploy.service"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

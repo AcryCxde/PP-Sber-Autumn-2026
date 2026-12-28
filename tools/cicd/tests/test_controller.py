@@ -203,9 +203,8 @@ def test_late_release_cannot_downgrade_completed_descendant(system):
     assert factory().state["current"] == release.to_dict()
 
 
-def test_submission_waits_for_activating_service_before_replacing_pending_request(
-    tmp_path, monkeypatch
-):
+@pytest.fixture
+def submission(tmp_path, monkeypatch):
     import io
     from types import SimpleNamespace
     from tools.cicd.cold_backup import atomic_json
@@ -228,25 +227,20 @@ def test_submission_waits_for_activating_service_before_replacing_pending_reques
             )
         ),
     )
-    calls = []
-
-    def command(args):
-        calls.append(args[1])
-        if args[1] == "show":
-            assert not (state / "request.json").exists()
-            return b"activating\n" if calls.count("show") == 1 else b"inactive\n"
-        return b""
-
-    monkeypatch.setattr(module, "run", command)
-    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
+    previous = b'{"previous":"pending request"}'
+    (state / "request.json").write_bytes(previous)
+    record = SimpleNamespace(
+        config={"github_token": str(token)}, release=release, state=state,
+        previous=previous, calls=[], returncode=0, running=False, killed=False,
+    )
 
     class Waiter:
-        returncode = 0
-
         def __init__(self, args, **kwargs):
-            assert calls == ["show", "show", "reset-failed"]
+            record.calls.append(args[1])
             assert json.loads((state / "request.json").read_text()) == release.to_dict()
             assert args == ["systemctl", "start", "coreteams-deploy.service"]
+            assert kwargs == {"stdout": module.subprocess.DEVNULL, "stderr": module.subprocess.DEVNULL}
+            self.returncode = record.returncode
 
         def __enter__(self):
             return self
@@ -255,10 +249,133 @@ def test_submission_waits_for_activating_service_before_replacing_pending_reques
             pass
 
         def poll(self):
-            return 0
+            return None if record.running else self.returncode
 
+        def kill(self):
+            record.killed = True
+
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(module.subprocess, "Popen", Waiter)
-    module.submit({"github_token": str(token)})
+    return record
+
+
+@pytest.mark.parametrize("busy", ["activating", "active", "reloading", "deactivating", "maintenance", "refreshing"])
+@pytest.mark.parametrize("ready", ["inactive", "failed"])
+def test_submission_waits_before_replacing_pending_request(submission, monkeypatch, busy, ready):
+    s = submission
+    observations = iter((busy, ready))
+
+    def command(args):
+        s.calls.append(args[1])
+        if args[1] == "show":
+            assert (s.state / "request.json").read_bytes() == s.previous
+            return (next(observations) + "\n").encode()
+        assert args == ["systemctl", "reset-failed", "coreteams-deploy.service"]
+        assert json.loads((s.state / "request.json").read_text()) == s.release.to_dict()
+        return b""
+
+    monkeypatch.setattr(module, "run", command)
+    module.submit(s.config)
+    assert s.calls == ["show", "show", *(["reset-failed"] if ready == "failed" else []), "start"]
+
+
+@pytest.mark.parametrize("unloaded", [False, True])
+def test_submission_starts_inactive_unit_without_reset(submission, monkeypatch, unloaded):
+    s = submission
+    loaded = True
+
+    def command(args):
+        nonlocal loaded
+        s.calls.append(args[1])
+        if args[1] == "show":
+            # systemctl show can return inactive without retaining a loaded unit.
+            loaded = not unloaded
+            return b"inactive\n"
+        if not loaded:
+            raise module.DeploymentFailure({"command": "systemctl", "category": "exit", "exit_code": 1})
+        pytest.fail("Inactive unit must not be reset")
+
+    monkeypatch.setattr(module, "run", command)
+    module.submit(s.config)
+    assert s.calls == ["show", "start"]
+    assert loaded is not unloaded
+
+
+@pytest.mark.parametrize("active_state", [b"", b"unknown\n", b"inactive\nfailed\n", b"secret external status\n"])
+def test_submission_rejects_unexpected_state_without_replacing_request(submission, monkeypatch, active_state):
+    s = submission
+    monkeypatch.setattr(module, "run", lambda args: s.calls.append(args[1]) or active_state)
+    with pytest.raises(module.DeploymentFailure) as error:
+        module.submit(s.config)
+    assert error.value.details == {"stage": "submit", "check": "show", "category": "validation"}
+    assert "secret" not in str(error.value)
+    assert s.calls == ["show"]
+    assert (s.state / "request.json").read_bytes() == s.previous
+
+
+@pytest.mark.parametrize("operation", ["show", "reset-failed"])
+def test_submission_systemctl_error_stops_before_start(submission, monkeypatch, operation):
+    s = submission
+
+    def command(args, **kwargs):
+        s.calls.append(args[1])
+        return module.subprocess.CompletedProcess(
+            args, 1 if args[1] == operation else 0, b"failed\n", b"secret external error",
+        )
+
+    monkeypatch.setattr(module.subprocess, "run", command)
+    with pytest.raises(module.DeploymentFailure) as error:
+        module.submit(s.config)
+    assert error.value.details == {
+        "stage": "submit", "check": operation, "command": "systemctl", "category": "exit", "exit_code": 1,
+    }
+    assert "secret" not in str(error.value)
+    assert s.calls == (["show"] if operation == "show" else ["show", "reset-failed"])
+    request = (s.state / "request.json").read_bytes()
+    if operation == "show":
+        assert request == s.previous
+    else:
+        assert json.loads(request) == s.release.to_dict()
+
+
+@pytest.mark.parametrize("busy", ["activating", "active", "reloading", "deactivating", "maintenance", "refreshing"])
+def test_submission_busy_deadline_preserves_pending_request(submission, monkeypatch, busy):
+    s = submission
+    clock = [0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + module.SUBMIT_SECONDS))
+    monkeypatch.setattr(module, "run", lambda args: s.calls.append(args[1]) or busy.encode())
+    with pytest.raises(ValueError, match="Controller busy"):
+        module.submit(s.config)
+    assert clock[0] == module.SUBMIT_SECONDS
+    assert s.calls == ["show", "show"]
+    assert (s.state / "request.json").read_bytes() == s.previous
+
+
+def test_submission_start_failure_is_safely_identified(submission, monkeypatch):
+    s = submission
+    s.returncode = 1
+    monkeypatch.setattr(module, "run", lambda args: b"inactive\n")
+    with pytest.raises(module.DeploymentFailure) as error:
+        module.submit(s.config)
+    assert error.value.details == {"stage": "submit", "check": "start", "category": "validation"}
+    assert s.calls == ["start"]
+
+
+def test_submission_waiter_deadline_only_kills_waiter(submission, monkeypatch):
+    s = submission
+    s.running = True
+    clock = [0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + module.SUBMIT_SECONDS))
+    monkeypatch.setattr(module, "run", lambda args: s.calls.append(args[1]) or b"inactive\n")
+    with pytest.raises(module.DeploymentFailure) as error:
+        module.submit(s.config)
+    assert error.value.details == {"stage": "submit", "check": "start", "category": "runtime"}
+    assert clock[0] == module.SUBMIT_SECONDS
+    assert s.killed
+    assert s.calls == ["show", "start"]
+    assert json.loads((s.state / "request.json").read_text()) == s.release.to_dict()
 
 
 def test_interrupted_restore_finishes_and_retries_in_one_request(system):
