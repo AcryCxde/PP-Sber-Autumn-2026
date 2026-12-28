@@ -49,6 +49,8 @@ def task_prompt(cmd: MessageCmd) -> str:
 def turn_started_payload(prompt: str, cmd: MessageCmd) -> dict[str, JsonValue]:
     """Поля входа пишутся в журнал только если заданы: прежние записи не меняются."""
     payload: dict[str, JsonValue] = {"prompt": prompt}
+    if cmd.comparison_result:
+        payload["comparison_result"] = True
     if cmd.roles:
         payload["roles"] = list(cmd.roles)
     if cmd.stage is not None:

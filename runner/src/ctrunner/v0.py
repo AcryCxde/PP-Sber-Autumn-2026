@@ -39,6 +39,7 @@ class EventType(StrEnum):
     TEAM_OBSERVED = "team.observed"
     TEAM_CONTRIBUTION = "team.contribution"  # bounded structured evidence; backend-only
     TEAM_REVIEW = "team.review"
+    COMPARISON_RESULT = "comparison.result"  # negotiated backend-only terminal text
     RUN_STARTED = "run.started"
     ROLE_STARTED = "role.started"
     ROLE_COMPLETED = "role.completed"
@@ -126,6 +127,7 @@ class _Write:
 
 @dataclass(slots=True)
 class _Run:
+    comparison_result: bool = False
     trusted_agents: tuple[TrustedAgent, ...] = ()
     runtime_id: str | None = None
     observed_names: tuple[str, ...] = ()
@@ -163,6 +165,7 @@ class Translator:
                 if change.started is not None:
                     payload = _object(event.payload)
                     self._runs[change.started] = _Run(
+                        comparison_result=payload.get("comparison_result") is True,
                         trusted_agents=parse_agents(payload.get("trusted_agents"))
                     )
                     out.emit(change.started, EventType.RUN_STARTED, {})
@@ -243,7 +246,19 @@ class Translator:
             run.team_started.add(parent)
             self._team_event(out, run_id, run, "started", parent, run.roles[parent])
         if msg.get("type") == "result":
+            if parent is not None:
+                return  # child results are neither root usage nor terminal authority
             out.drafts.append(usage_draft(self._project_id, event))
+            if run.comparison_result:
+                text = msg.get("result")
+                invalid = (
+                    msg.get("is_error") is not False or msg.get("subtype") != "success"
+                    or (text is not None and not isinstance(text, str))
+                    or (isinstance(text, str) and len(text) > 128000)
+                )
+                out.emit(run_id, EventType.COMPARISON_RESULT, {
+                    "text": None if invalid else text, "invalid": invalid,
+                })
             return
         parent = msg.get("parent_tool_use_id")
         author = run.roles.get(parent) if isinstance(parent, str) else None

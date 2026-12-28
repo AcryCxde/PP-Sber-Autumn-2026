@@ -41,6 +41,7 @@ EVENT_FIELDS = {
                        "cache_read_input_tokens", "num_turns", "duration_ms",
                        "duration_api_ms", "cost_usd"},
     "artifact.created": {"artifact_id", "path", "commit_sha", "role_id", "size_bytes", "sha256"},
+    "comparison.result": {"text", "invalid"},
     "run.completed": set(),
     "run.failed": {"code", "retryable"},
     "run.outcome_unknown": {"code"},
@@ -112,6 +113,11 @@ def validate_event(event: Any, project: str) -> dict[str, Any]:
         raise TransportError("invalid_attempt")
     if "context_restored" in payload and type(payload["context_restored"]) is not bool:
         raise TransportError("invalid_context_restored")
+    if kind == "comparison.result":
+        if (type(payload["invalid"]) is not bool
+                or payload["text"] is not None and (not isinstance(payload["text"], str) or len(payload["text"]) > 128000)
+                or payload["invalid"] and payload["text"] is not None):
+            raise TransportError("invalid_comparison_result")
     if kind == "team.observed":
         if (payload.get("kind") not in {"inventory", "sent", "started", "returned", "failed"}
                 or not isinstance(payload.get("runtimeId"), str) or not 1 <= len(payload["runtimeId"]) <= 160
@@ -309,8 +315,11 @@ class RunnerTransport:
                 backend_run_id: str | None = None, tool_policy: str | None = None,
                 business_output_path: str | None = None,
                 trusted_agents: list[dict[str, Any]] | None = None,
-                review_snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+                review_snapshot: dict[str, Any] | None = None,
+                comparison_result: bool = False) -> dict[str, Any]:
         _id(run_id)
+        if type(comparison_result) is not bool or comparison_result and tool_policy != "read_only_business":
+            raise TransportError("invalid_comparison_result")
         if tool_policy not in (None, "read_only_preparation", "analysis_only", "read_only_business", "write_business", 'independent_review') or tool_policy is not None and output is not None:
             raise TransportError("invalid_tool_policy")
         if tool_policy == "write_business":
@@ -378,6 +387,8 @@ class RunnerTransport:
                         or hashlib.sha256(value.encode()).hexdigest() != review_snapshot[digest]):
                     raise TransportError('invalid_review_snapshot')
         command = {"v": 1, "type": "command", "id": run_id, "kind": "message", "text": text}
+        if comparison_result:
+            command["comparison_result"] = True
         for name, value in (("roles", roles), ("stage", stage), ("input_files", input_files), ("output", output),
                             ("tool_policy", tool_policy), ("business_output_path", business_output_path),
                             ("trusted_agents", trusted_agents), ('review_snapshot', review_snapshot)):
@@ -465,6 +476,10 @@ class RunnerTransport:
         event = validate_event(body, project)
         with self._db() as db:
             run = self._run(db, project, event["run_id"])
+            if event["type"] == "comparison.result":
+                commands = db.execute("SELECT body FROM commands WHERE project=? AND run=?", (project, run["id"]))
+                if not any(json.loads(row[0]).get("comparison_result") is True for row in commands):
+                    raise TransportError("unrequested_comparison_result")
             seen = db.execute("SELECT body,source FROM events WHERE event_id=?", (event["event_id"],)).fetchone()
             source = json.dumps(event, sort_keys=True, ensure_ascii=False)
             if seen:

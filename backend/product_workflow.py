@@ -8,6 +8,7 @@ bind external claims to read excerpts; interpreting those claims still needs rev
 import hashlib
 import html
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, Literal
 from uuid import uuid4
@@ -331,8 +332,12 @@ def _comparison_output(output: str, *, required: bool) -> tuple[str, ComparisonC
     if "CORETEAMS_" not in text:
         if required:
             raise ComparisonFailure("missing_frame")
+        if text and _comparison_progress(text) is None:
+            raise ComparisonFailure("bad_frame")
         return text, None
     prefix, marker, payload = text.partition(COMPARISON_MARKER)
+    if prefix.strip() and _comparison_progress(prefix) is None:
+        raise ComparisonFailure("bad_frame")
     if len(prefix) > 64000 or len(marker + payload) > 64000:
         raise ComparisonFailure("bad_frame")
     if text.count(COMPARISON_MARKER) > 1:
@@ -362,6 +367,18 @@ def _comparison_output(output: str, *, required: bool) -> tuple[str, ComparisonC
     return prefix.strip(), content
 
 
+def _comparison_progress(text: str) -> str | None:
+    """Only plain narration crosses the pre-validation publication boundary.
+
+    Keep suspicious output in the fold for strict final validation, never in
+    messages/replay. This is classification, not format repair.
+    """
+    if (any(token in text for token in ("{", "}", "[", "]", "```", "~~~"))
+            or "CORETEAM" in text.upper() or re.search(r'["\u201c][^"\u201d\n]+["\u201d]\s*:', text)):
+        return None
+    return text.strip() or None
+
+
 class ComparisonOutput:
     """Fold trusted root messages only; child evidence must never enter this fold.
 
@@ -383,10 +400,13 @@ class ComparisonOutput:
         if self.frame_started:
             return None
         if "CORETEAMS_" not in text:
-            return text.strip() or None
+            progress = _comparison_progress(text)
+            if progress is None and text.strip():
+                self.frame_started = True
+            return progress
         self.frame_started = True
         prefix, _, _ = text.partition("CORETEAMS_")
-        return prefix.strip() if prefix.endswith("\n") and prefix.strip() else None
+        return _comparison_progress(prefix) if prefix.endswith("\n") else None
 
     def resolve(self, final: str = "") -> str:
         _, streamed = _comparison_output("\n".join(self.parts), required=not bool(final))
@@ -598,6 +618,22 @@ async def _save_phase_document(
     session.add(artifact)
     await session.flush()
     return {"artifactId": f"a{artifact.id}", "sourceSha256": artifact.sha256}
+
+
+async def lock_workflow_finalization(session: AsyncSession, technical_run_id: str):
+    """Keep API ordering: Project → Conversation → Run, until the caller commits.
+
+    Phase/artifact writes may lock Run before finalize_run; lock the shared
+    context first so successful publication and rejected diagnostics cannot race
+    terminal delivery. A rollback releases these locks; finalize_run reacquires
+    its own context before checking terminal and appending any diagnostic.
+    """
+    from backend.repository import _lock_run_context
+
+    project_id = await session.scalar(select(ProjectRun.project_id).where(ProjectRun.run_id == technical_run_id))
+    if project_id is not None:
+        await session.execute(update(Project).where(Project.id == project_id).values(updated_at=Project.updated_at))
+    return await _lock_run_context(session, technical_run_id)
 
 
 async def complete_workflow_phase(session: AsyncSession, technical_run_id: str, output: str) -> None:

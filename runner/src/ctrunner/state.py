@@ -52,6 +52,8 @@ EMPTY: Final = PersistedState(None, None, None, 0, ())
 
 def _cmd_json(cmd: MessageCmd) -> dict[str, JsonValue]:
     doc: dict[str, JsonValue] = {"id": cmd.id, "text": cmd.text}
+    if cmd.comparison_result:
+        doc["comparison_result"] = True
     if cmd.roles:
         doc["roles"] = list(cmd.roles)
     if cmd.stage is not None:

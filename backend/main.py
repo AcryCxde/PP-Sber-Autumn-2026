@@ -69,7 +69,7 @@ from backend.workflow_review_runtime import (
     accept_options, apply_review, contribution_instruction, prepare_team, review_result, result_text as contribution_text,
 )
 from backend.product_workflow import (
-    AnalysisFailure, analysis_instruction, committed_preparation, complete_workflow_phase,
+    AnalysisFailure, analysis_instruction, committed_preparation, complete_workflow_phase, lock_workflow_finalization,
     phase_instruction, planning_instruction, save_analysis, split_analysis, workflow_runtime_context,
     ComparisonFailure, ComparisonOutput, comparison_failure_message,
 )
@@ -931,15 +931,16 @@ async def execute_cli_run(
         assistant_content = "\n\n".join(assistant_parts).strip()
         diagnostic = comparison_diagnostic
         async with app_state.database.session() as session:
-            existing = await session.get(Run, run_id) if runtime_phase == "options" else None
+            if failed_model is not None and session.get_bind().dialect.name == "sqlite":
+                await session.execute(text("BEGIN IMMEDIATE"))
+            locked = await lock_workflow_finalization(session, run_id) if runtime_phase is not None else None
+            existing = locked[0] if locked is not None else None
             if existing is not None and existing.status in TERMINAL_RUN_STATUSES:
                 finalization = await finalize_run(
                     session, run_id, assistant_content=None, status=existing.status,
                     exit_code=exit_code, session_id=observed_session_id,
                 )
                 return finalization.terminal_event
-            if failed_model is not None and session.get_bind().dialect.name == "sqlite":
-                await session.execute(text("BEGIN IMMEDIATE"))
             if runtime_phase is not None and run_status == "completed":
                 try:
                     await complete_workflow_phase(session, run_id, workflow_output or "")
@@ -951,6 +952,7 @@ async def execute_cli_run(
                         except (AnalysisFailure, ValueError):
                             # Keep the durable draft when independent review is incomplete.
                             await session.rollback()
+                            await lock_workflow_finalization(session, run_id)
                             await complete_workflow_phase(session, run_id, workflow_output or "")
                 except AnalysisFailure as error:
                     await session.rollback()
@@ -966,10 +968,6 @@ async def execute_cli_run(
                         assistant_content = workflow_output
             else:
                 final_status, final_error = run_status, error_code
-            if diagnostic:
-                workflow_public_events.append(await append_event(
-                    session, run_id, message_created_event(diagnostic), commit=False,
-                ))
             finalization = await finalize_run(
                 session,
                 run_id,
@@ -981,8 +979,11 @@ async def execute_cli_run(
                 cost_usd=usage.get("cost_usd"),
                 turns=usage.get("num_turns"),
                 error_code=final_error,
+                diagnostic=diagnostic,
                 commit=failed_model is None and runtime_phase is None,
             )
+            if finalization.diagnostic_event is not None:
+                workflow_public_events.append(finalization.diagnostic_event)
             if runtime_phase is not None:
                 if final_status == "completed" and finalization.status != "completed":
                     # Confirmation/session checks can downgrade the terminal. Roll

@@ -363,7 +363,10 @@ def test_runner_exact_version_review_controls_real_public_approval(tmp_path, mon
                         'findings': ['Supported comparison'], 'sourceIds': []}}))
         else:
             output = analysis_frame() if 'CORETEAMS_ANALYSIS' in text else plan_frame(CYCLE_PLAN)
-        return [*events, ('message.created', {'role_id': None, 'text': output}), ('run.completed', {})]
+        events.append(('message.created', {'role_id': None, 'text': output}))
+        if command.get('comparison_result'):
+            events.append(('comparison.result', {'text': output, 'invalid': False}))
+        return [*events, ('run.completed', {})]
 
     runner = FakeRunner(app.state.runner_transport, docker, script)
     with TestClient(app) as client:

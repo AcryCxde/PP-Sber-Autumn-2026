@@ -42,8 +42,13 @@ class MessageCmd:
     business_output_path: str | None = None
     trusted_agents: tuple[TrustedAgent, ...] = ()
     review_snapshot: ReviewSnapshot | None = None
+    comparison_result: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.comparison_result) is not bool or (
+            self.comparison_result and self.tool_policy != "read_only_business"
+        ):
+            raise ProtocolError("comparison result requires read-only business policy")
         if (self.tool_policy == "independent_review") != (self.review_snapshot is not None):
             raise ProtocolError("review snapshot requires independent policy")
         if self.review_snapshot is not None and (
@@ -218,6 +223,7 @@ def parse_message(command_id: str, raw: Mapping[str, object]) -> MessageCmd:
         else _input_path(raw["business_output_path"]),
         parse_agents(raw.get("trusted_agents")),
         parse_snapshot(raw.get("review_snapshot")),
+        raw.get("comparison_result", False),
     )
 
 

@@ -46,6 +46,25 @@ def comparison_case(case):
     elif case == 'duplicate_option':
         content['options'][1]['id'] = 'A'
     text = frame(content)
+    if case in {'bare_object', 'bare_array', 'fenced', 'mismarked', 'malformed_unmarked', 'split_unmarked', 'ambiguous_prefix', 'ambiguous_terminal', 'unbraced_field'}:
+        raw = '{"private_unexpected_field":"SENSITIVE_MODEL_DATA"}'
+        if case == 'unbraced_field':
+            raw = '"private_unexpected_field":"SENSITIVE_MODEL_DATA"'
+        elif case == 'bare_array':
+            raw = '[' + raw + ']'
+        elif case == 'fenced':
+            raw = '```json\n' + raw + '\n```'
+        elif case == 'mismarked':
+            raw = 'CORETEAM_COMPARISON ' + raw
+        elif case == 'malformed_unmarked':
+            raw = 'Итог:\n{"private_unexpected_field":"SENSITIVE_MODEL_DATA"'
+        elif case == 'split_unmarked':
+            return [PROGRESS, '{', '"private_unexpected_field":"SENSITIVE_MODEL_DATA"', '}'], raw
+        elif case == 'ambiguous_prefix':
+            return [PROGRESS, raw, text], text
+        elif case == 'ambiguous_terminal':
+            return [PROGRESS, raw], text
+        return [PROGRESS, raw], raw
     if case == 'missing' or case == 'child_only':
         return [PROGRESS], ''
     if case == 'json':
@@ -56,6 +75,10 @@ def comparison_case(case):
         text = 'prefix without newline ' + text
     elif case == 'multiple':
         return [PROGRESS, text, frame({**COMPARISON, 'recommendedOptionId': 'B'})], text
+    if case == 'terminal_only':
+        return [PROGRESS], text
+    if case in {'null_final', 'empty_final', 'whitespace_final'}:
+        return [PROGRESS, text], {'null_final': None, 'empty_final': '', 'whitespace_final': '  '}[case]
     if case == 'conflict':
         return [PROGRESS, text], frame({**COMPARISON, 'recommendedOptionId': 'B'})
     if case == 'invalid_final':
@@ -75,27 +98,67 @@ CATEGORIES = {
     'conflict': 'conflicting_finals', 'invalid_final': 'invalid_schema', 'prose_final': 'missing_frame',
     'stale': 'stale_execution', 'unsafe': 'unsafe_execution',
     'object_final': 'bad_frame', 'list_final': 'bad_frame', 'number_final': 'bad_frame',
+    'bare_object': 'bad_frame', 'bare_array': 'bad_frame', 'fenced': 'bad_frame',
+    'mismarked': 'bad_frame', 'malformed_unmarked': 'bad_frame', 'split_unmarked': 'bad_frame',
+    'ambiguous_terminal': 'bad_frame', 'unbraced_field': 'bad_frame',
+    'ambiguous_prefix': 'bad_frame', 'missing_result': 'missing_frame', 'error_result': 'bad_frame',
+    'race_after_rollback': 'unsafe_execution',
 }
 
 
 @pytest.mark.parametrize('runtime', ['cli', 'runner'])
 @pytest.mark.parametrize('case', ['success', 'combined', 'missing', 'child_only', 'json', 'schema',
                                  'unknown_source', 'recommendation', 'duplicate_option',
-                                 'duplicate_key', 'bad_frame', 'multiple', 'stale', 'unsafe'])
+                                 'duplicate_key', 'bad_frame', 'multiple', 'stale', 'unsafe',
+                                 'bare_object', 'bare_array', 'fenced', 'mismarked', 'malformed_unmarked',
+                                 'split_unmarked', 'ambiguous_prefix', 'ambiguous_terminal', 'race_after_rollback',
+                                 'unbraced_field', 'terminal_only', 'null_final', 'empty_final', 'whitespace_final'])
 def test_options_root_contract_persists_progress_and_atomic_result(tmp_path, monkeypatch, caplog, runtime, case):
     _exercise(tmp_path, monkeypatch, caplog, runtime, case)
 
 
 @pytest.mark.parametrize('case', ['conflict', 'invalid_final', 'prose_final', 'child_result', 'duplicate_result',
                                  'object_final', 'list_final', 'number_final'])
-def test_cli_final_cannot_override_or_repair_stream(tmp_path, monkeypatch, caplog, case):
-    _exercise(tmp_path, monkeypatch, caplog, 'cli', case)
+@pytest.mark.parametrize('runtime', ['cli', 'runner'])
+def test_final_cannot_override_or_repair_stream(tmp_path, monkeypatch, caplog, case, runtime):
+    _exercise(tmp_path, monkeypatch, caplog, runtime, case)
+
+
+@pytest.mark.parametrize('case', ['missing_result', 'error_result'])
+def test_runner_requires_negotiated_root_result(tmp_path, monkeypatch, caplog, case):
+    _exercise(tmp_path, monkeypatch, caplog, 'runner', case)
+
+
+def test_older_runner_remains_stream_compatible(tmp_path, monkeypatch, caplog):
+    _exercise(tmp_path, monkeypatch, caplog, 'runner', 'legacy_success')
 
 
 def _exercise(tmp_path, monkeypatch, caplog, runtime, case):
     calls = []
     option_cases = [case]
     newer_run = str(uuid4())
+    if case == 'race_after_rollback':
+        module = main if runtime == 'cli' else runner_executor
+        original_finalize = module.finalize_run
+        original_complete = module.complete_workflow_phase
+
+        async def reject_phase(db, run_id, text):
+            from backend.product_workflow import AnalysisFailure
+            if text.startswith(MARKER):
+                raise AnalysisFailure('SENSITIVE_MODEL_DATA')
+            await original_complete(db, run_id, text)
+
+        async def terminal_race(db, run_id, **kwargs):
+            if kwargs.get('diagnostic'):
+                # Rejection rolled its projection transaction back; a different
+                # finalizer wins before the diagnostic finalizer locks its run.
+                async with app.state.database.session() as winner:
+                    await original_finalize(winner, run_id, assistant_content=None, status='failed',
+                        exit_code=None, error_code='workflow_phase_invalid')
+            return await original_finalize(db, run_id, **kwargs)
+
+        monkeypatch.setattr(module, 'complete_workflow_phase', reject_phase)
+        monkeypatch.setattr(module, 'finalize_run', terminal_race)
     if case == 'stale':
         module = main if runtime == 'cli' else runner_executor
         original_complete = module.complete_workflow_phase
@@ -156,7 +219,7 @@ def _exercise(tmp_path, monkeypatch, caplog, runtime, case):
         docker = FakeDocker()
         app = make_runner_app(tmp_path, docker)
         app.state.runner_manager.bridge.is_connected = lambda project: True
-        app.state.runner_manager.bridge.supports = lambda project, capability: True
+        app.state.runner_manager.bridge.supports = lambda project, capability: not (case == 'legacy_success' and capability == 'comparison_result_v1')
 
         def script(command, container):
             if command['kind'] != 'message':
@@ -165,7 +228,9 @@ def _exercise(tmp_path, monkeypatch, caplog, runtime, case):
             if text is not None:
                 messages = [('message.created', {'role_id': None, 'text': text})]
             else:
-                current_roots, _ = comparison_case(option_cases[0])
+                current_roots, current_final = comparison_case(option_cases[0])
+                if case == 'child_result':
+                    current_roots, current_final = [PROGRESS], ''
                 messages = [('message.created', {'role_id': 'untrusted-child', 'text': frame()})]
                 messages += [('message.created', {'role_id': None, 'text': part}) for part in current_roots]
                 if case == 'unsafe':
@@ -173,6 +238,16 @@ def _exercise(tmp_path, monkeypatch, caplog, runtime, case):
                         'text': 'SENSITIVE_MODEL_DATA', 'header': None, 'options': [],
                         'multi_select': False, 'allow_custom': True,
                     }]}))
+                if case != 'legacy_success':
+                    assert command.get('comparison_result') is True
+                if case not in {'missing_result', 'legacy_success'}:
+                    invalid = case in {'object_final', 'list_final', 'number_final', 'error_result'}
+                    result = ('comparison.result', {'text': None if invalid else current_final, 'invalid': invalid})
+                    messages.append(result)
+                    if case == 'duplicate_result':
+                        messages.append(result)
+            if text is not None:
+                assert 'comparison_result' not in command
             return [('run.started', {}), *messages, ('run.completed', {})]
 
         runner = FakeRunner(app.state.runner_transport, docker, script)
@@ -193,7 +268,7 @@ def _exercise(tmp_path, monkeypatch, caplog, runtime, case):
                 public_id = started['activeRunId']
                 done = wait_run(client, pid, public_id)
                 state = client.get(route).json()
-            success = case in {'success', 'combined'}
+            success = case in {'success', 'combined', 'legacy_success', 'terminal_only', 'null_final', 'empty_final', 'whitespace_final'}
             assert done['status'] == ('completed' if success else 'failed'), done
             assert calls == ['options']  # no hidden repair/team rerun
             run_route = f'/api/v2/projects/{pid}/runs/{public_id}'
@@ -237,7 +312,11 @@ def _exercise(tmp_path, monkeypatch, caplog, runtime, case):
                 assert state['comparison'] is None and state['optionsVersion'] == 0
                 if case == 'stale':
                     assert state['activeRunId'] == newer_run
-                assert any(COMPARISON_FAILURE_MESSAGES[category] in item['text'] for item in done['messages'])
+                if case == 'race_after_rollback':
+                    assert not any(COMPARISON_FAILURE_MESSAGES[category] in item['text'] for item in done['messages'])
+                    assert sum(e['type'] == 'run.failed' for e in replay) == 1
+                else:
+                    assert any(COMPARISON_FAILURE_MESSAGES[category] in item['text'] for item in done['messages'])
                 assert f'attempt_id={technical_id} category={category}' in caplog.text
                 assert 'SENSITIVE_MODEL_DATA' not in caplog.text
                 # The unchanged workflow_phase_invalid retry contract is still usable.

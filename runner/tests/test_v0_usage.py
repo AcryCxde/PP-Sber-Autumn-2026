@@ -98,6 +98,42 @@ def test_late_result_after_terminal_event_is_not_published() -> None:
     assert types(drafts) == ["run.started", "run.completed"]
 
 
+def test_comparison_result_is_opt_in_root_only_and_stable() -> None:
+    start = row(1, "turn_started", {"comparison_result": True})
+    root = result_row(3, result="CORETEAMS_COMPARISON {}")
+    child = result_row(2, parent_tool_use_id="child", result="PRIVATE_CHILD")
+    transcript = (start, child, root, row(4, "turn_completed", {}))
+    drafts = rows(*transcript)
+    assert types(drafts) == ["run.started", "usage.reported", "comparison.result", "run.completed"]
+    assert drafts[2].payload == {"text": "CORETEAMS_COMPARISON {}", "invalid": False}
+    assert rows(*transcript) == drafts
+    assert "PRIVATE_CHILD" not in str(drafts)
+    assert types(rows(started(), root)) == ["run.started", "usage.reported"]
+    late = rows(start, row(2, "turn_completed", {}), root)
+    assert types(late) == ["run.started", "run.completed"]
+
+
+@pytest.mark.parametrize("fields", [
+    {"result": {}}, {"result": []}, {"result": 3}, {"result": True},
+    {"result": "x" * 128001}, {"result": "PRIVATE", "is_error": True},
+    {"result": "PRIVATE", "subtype": "error_max_turns"},
+])
+def test_invalid_comparison_result_carries_no_raw_value(fields: dict[str, JsonValue]) -> None:
+    drafts = rows(row(1, "turn_started", {"comparison_result": True}), result_row(2, **fields))
+    assert drafts[-1].payload == {"text": None, "invalid": True}
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_successful_empty_comparison_terminal_is_still_seen(value: JsonValue) -> None:
+    drafts = rows(row(1, "turn_started", {"comparison_result": True}), result_row(2, result=value))
+    assert drafts[-1].payload == {"text": value, "invalid": False}
+
+
+def test_duplicate_root_results_are_not_silently_discarded() -> None:
+    drafts = rows(row(1, "turn_started", {"comparison_result": True}), result_row(2), result_row(3))
+    assert types(drafts).count("comparison.result") == 2
+
+
 def test_internal_result_fields_stay_out_of_usage() -> None:
     result = result_row(2, result="секрет", session_id="749df2fe", total_cost_usd=0.1)
     public = json.dumps(rows(started(), result)[1].payload)

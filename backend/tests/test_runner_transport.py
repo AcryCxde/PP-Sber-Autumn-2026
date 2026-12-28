@@ -17,6 +17,28 @@ def transport(tmp_path):
     return RunnerTransport(tmp_path / "transport.db")
 
 
+def test_comparison_terminal_requires_exact_run_opt_in_and_is_replayable(transport):
+    transport.message('p1', 'run-1', 'c1', 'ordinary')
+    event = draft('comparison.result', {'text': 'SENSITIVE_MODEL_DATA', 'invalid': False})
+    with pytest.raises(TransportError, match='unrequested_comparison_result'):
+        transport.ingest('p1', 1, event)
+    ordinary = transport.events('p1', 'run-1')
+    assert not any(e['type'] == 'comparison.result' for e in ordinary)
+    assert 'SENSITIVE_MODEL_DATA' not in str(ordinary)
+    command = transport.message('p2', 'options', 'c2', 'compare', tool_policy='read_only_business', comparison_result=True)
+    assert command['comparison_result'] is True
+    opted = draft('comparison.result', {'text': None, 'invalid': False}, run='options', project='p2')
+    assert transport.ingest('p2', 1, opted)
+    assert not RunnerTransport(transport.database).ingest('p2', 1, opted)
+    assert transport.events('p2', 'options')[-1]['payload'] == opted['payload']
+    for payload in ({'text': {}, 'invalid': False}, {'text': 'x', 'invalid': True},
+                    {'text': None, 'invalid': 1}, {'text': None, 'invalid': False, 'private': 'secret'}):
+        with pytest.raises(TransportError):
+            transport.ingest('p2', 2, draft('comparison.result', payload, 'bad', run='options', project='p2'))
+    with pytest.raises(TransportError, match='invalid_comparison_result'):
+        transport.message('p3', 'bad', 'bad', 'ordinary', comparison_result=True)
+
+
 def test_trusted_roster_references_and_observations_roundtrip_without_private_fields(transport):
     from backend.product_team import TeamState, request_agent
 

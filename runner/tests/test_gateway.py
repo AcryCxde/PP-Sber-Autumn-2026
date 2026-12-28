@@ -51,6 +51,7 @@ def test_hello_shape() -> None:
                                     "read_only_business_v1": True,
                                     "write_business_v1": True,
                                     "independent_review_v1": True,
+                                    "comparison_result_v1": True,
                                     "trusted_team_v1": True,
                                     "trusted_team_domains_v1": True}}  # fmt: skip
 
