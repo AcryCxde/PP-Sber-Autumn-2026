@@ -23,11 +23,17 @@ def recover_comparison_envelope(output: str, *, marker: str) -> str:
     their rejection must not be bypassed by format recovery.
     """
     text = output.strip()
+    # Canonical output (including its narration prefix) has separate parser
+    # limits: 128k total, 64k prefix and 64k frame. Do not cap it as an envelope.
+    if not text.startswith(("{", "[", "```")):
+        return output
     if len(text) > 64000:
         raise ComparisonEnvelopeFailure
     fenced = _JSON_FENCE.fullmatch(text)
     payload = fenced.group(1).strip() if fenced else text
-    if fenced and "```" in payload:
+    if fenced and re.search(r"(?m)^[ \t]*```", payload):
+        # Real extra fence boundaries are not JSON string contents. The strict
+        # JSON parser below the caller will also reject trailing/extra blocks.
         raise ComparisonEnvelopeFailure
     if payload.startswith("{") and payload.endswith("}"):
         return marker + " " + payload

@@ -14,6 +14,15 @@ from backend.tests.test_product_workflow_cycle import COMPARISON
 MARKER = 'CORETEAMS_COMPARISON'
 
 
+def split_canonical(value):
+    """Real JSON object messages within an already-open canonical frame."""
+    return [MARKER + ' {"criteria": ' + json.dumps(value['criteria']) + ', "options": [',
+            *[json.dumps(option) + (',' if index + 1 < len(value['options']) else '')
+              for index, option in enumerate(value['options'])],
+            '], "recommendedOptionId": ' + json.dumps(value['recommendedOptionId'])
+            + ', "sourceIds": ' + json.dumps(value['sourceIds']) + '}']
+
+
 def envelope(shape, value=None):
     payload = json.dumps(COMPARISON if value is None else value, ensure_ascii=False)
     if shape == 'bare':
@@ -23,6 +32,51 @@ def envelope(shape, value=None):
     if shape == 'marked_fence':
         return '```json\n' + MARKER + ' ' + payload + '\n```'
     return MARKER + ' ' + payload
+
+
+@pytest.mark.parametrize('side', ['stream', 'final', 'both'])
+def test_canonical_separate_prefix_and_frame_limits_preserved(side):
+    value = {**COMPARISON, 'criteria': [str(index) + 'x' * 1800 for index in range(17)]}
+    canonical = envelope('canonical', value)
+    combined = 'Н' * 40000 + '\n' + canonical
+    assert 64000 < len(combined) < 128000 and len(canonical) < 64000
+    assert recover_comparison_envelope(combined, marker=MARKER) == combined
+    fold = ComparisonOutput()
+    fold.add_message(combined if side != 'final' else canonical)
+    resolved = fold.resolve(combined if side != 'stream' else canonical)
+    assert json.loads(resolved.removeprefix(MARKER + ' ')) == value
+    with pytest.raises(ComparisonFailure, match='bad_frame'):
+        fold.resolve('Н' * 64001 + '\n' + canonical)
+
+
+@pytest.mark.parametrize('final', ['', 'canonical', 'json_fence'])
+def test_original_canonical_assembly_precedes_part_recovery(final):
+    fold = ComparisonOutput()
+    for part in split_canonical(COMPARISON):
+        assert fold.add_message(part) is None
+    resolved = fold.resolve(envelope(final) if final else '')
+    assert json.loads(resolved.removeprefix(MARKER + ' ')) == COMPARISON
+
+
+@pytest.mark.parametrize('shape', ['bare', 'json_fence'])
+@pytest.mark.parametrize('position', ['before', 'after'])
+def test_distinct_candidate_cannot_hide_beside_split_canonical(shape, position):
+    parts = split_canonical(COMPARISON)
+    parts.insert(0 if position == 'before' else len(parts), envelope(shape))
+    fold = ComparisonOutput()
+    for part in parts:
+        fold.add_message(part)
+    with pytest.raises(ComparisonFailure):
+        fold.resolve(envelope('canonical'))
+
+
+@pytest.mark.parametrize('shape', ['json_fence', 'marked_fence'])
+def test_backticks_inside_json_strings_are_not_fence_boundaries(shape):
+    value = {**COMPARISON, 'criteria': ['Текст ```json и ``` внутри строки', 'SENSITIVE_MODEL_DATA']}
+    fold = ComparisonOutput()
+    assert fold.add_message(envelope(shape, value)) is None
+    resolved = fold.resolve(envelope(shape, value))
+    assert json.loads(resolved.removeprefix(MARKER + ' ')) == value
 
 
 @pytest.mark.parametrize('shape', ['bare', 'json_fence', 'marked_fence'])
@@ -119,6 +173,27 @@ def test_no_prose_extraction_or_new_repair_pass(text):
     fold.add_message(contract.PROGRESS)
     with pytest.raises(ComparisonFailure):
         fold.resolve(text)
+
+
+@pytest.mark.parametrize('runtime', ['cli', 'runner'])
+@pytest.mark.parametrize('case', ['split_canonical', 'embedded_backticks', 'large_canonical'])
+def test_review_regressions_preserve_backend_contract(tmp_path, monkeypatch, caplog, runtime, case):
+    value = {**COMPARISON, 'criteria': [*COMPARISON['criteria'], 'SENSITIVE_MODEL_DATA']}
+    if case == 'embedded_backticks':
+        value['criteria'] = [*value['criteria'], 'Литерал ```json и ``` в строке']
+        roots = [envelope('json_fence', value)]
+        final = envelope('json_fence', value)
+    elif case == 'split_canonical':
+        roots = split_canonical(value)
+        final = envelope('canonical', value)
+    else:
+        value['criteria'] += [str(index) + 'x' * 1800 for index in range(17)]
+        roots = ['Н' * 40000 + '\n' + envelope('canonical', value)]
+        final = roots[0]
+    monkeypatch.setattr(contract, 'comparison_case', lambda unused: (
+        [contract.PROGRESS, *roots], final,
+    ))
+    contract._exercise(tmp_path, monkeypatch, caplog, runtime, 'success')
 
 
 @pytest.mark.parametrize('runtime', ['cli', 'runner'])
