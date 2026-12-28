@@ -332,11 +332,11 @@ def _comparison_output(output: str, *, required: bool) -> tuple[str, ComparisonC
     if "CORETEAMS_" not in text:
         if required:
             raise ComparisonFailure("missing_frame")
-        if text and _comparison_progress(text) is None:
+        if _structured_comparison_text(text):
             raise ComparisonFailure("bad_frame")
         return text, None
     prefix, marker, payload = text.partition(COMPARISON_MARKER)
-    if prefix.strip() and _comparison_progress(prefix) is None:
+    if _structured_comparison_text(prefix):
         raise ComparisonFailure("bad_frame")
     if len(prefix) > 64000 or len(marker + payload) > 64000:
         raise ComparisonFailure("bad_frame")
@@ -367,16 +367,22 @@ def _comparison_output(output: str, *, required: bool) -> tuple[str, ComparisonC
     return prefix.strip(), content
 
 
-def _comparison_progress(text: str) -> str | None:
-    """Only plain narration crosses the pre-validation publication boundary.
+def _structured_comparison_text(text: str) -> bool:
+    """Recognize structured candidates, not ordinary product names/bracket labels."""
+    return bool(re.search(
+        r'(?im)^\s*(?:[{}\[\]]|```|~~~|CORETEAMS?[_ -]+[A-Z_]+\b|'
+        r'["\u201c]|:|(?:-\s*)?[\w.-]+\s*:)', text,
+    ))
 
-    Keep suspicious output in the fold for strict final validation, never in
-    messages/replay. This is classification, not format repair.
+
+def _comparison_progress(text: str) -> str | None:
+    """Withhold ambiguous fragments before any later schema validation.
+
+    A quoted key alone or a leading colon can be a split field; once one is
+    withheld add_message keeps all following fragments private. This classifier
+    never repairs output and is separate from required-frame validation.
     """
-    if (any(token in text for token in ("{", "}", "[", "]", "```", "~~~"))
-            or "CORETEAM" in text.upper() or re.search(r'["\u201c][^"\u201d\n]+["\u201d]\s*:', text)):
-        return None
-    return text.strip() or None
+    return None if _structured_comparison_text(text) else text.strip() or None
 
 
 class ComparisonOutput:
@@ -409,6 +415,7 @@ class ComparisonOutput:
         return _comparison_progress(prefix) if prefix.endswith("\n") else None
 
     def resolve(self, final: str = "") -> str:
+        final = final.strip()
         _, streamed = _comparison_output("\n".join(self.parts), required=not bool(final))
         _, terminal = _comparison_output(final, required=True) if final else ("", None)
         if streamed is not None and terminal is not None and streamed != terminal:

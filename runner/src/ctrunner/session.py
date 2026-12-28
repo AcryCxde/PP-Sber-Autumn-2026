@@ -320,13 +320,19 @@ class Session:
             self._touch()
             if isinstance(self._state, Working) and self._state.cmd.review_snapshot is not None:
                 continue  # writer events do not belong to the isolated review turn
+            next_state, effects = on_message(self._state, msg)
             payload = normalize(msg)
             if payload is not None:
+                if (isinstance(self._state, Working) and self._state.cmd.comparison_result
+                        and payload.get("type") == "result"):
+                    payload["comparison_terminal"] = isinstance(next_state, Committing) or any(
+                        isinstance(effect, TurnFailedFx) for effect in effects
+                    )
                 self._log.append(EventKind.SDK, self._turn_id(), payload)
             sid = session_id_of(msg)
             if sid is not None and is_session_id(sid):
                 self._session_id = sid
-            self._state, effects = on_message(self._state, msg)
+            self._state = next_state
             await self._apply(client, effects)
             self._save()
         return Exit.CRASHED  # поток SDK не заканчивается, пока жив процесс CLI

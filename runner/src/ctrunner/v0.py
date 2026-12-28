@@ -249,7 +249,7 @@ class Translator:
             if run.comparison_result and parent is not None:
                 return  # comparison child results are not root terminal authority
             out.drafts.append(usage_draft(self._project_id, event))
-            if run.comparison_result:
+            if run.comparison_result and msg.get("comparison_terminal") is True:
                 text = msg.get("result")
                 invalid = (
                     msg.get("is_error") is not False or msg.get("subtype") != "success"

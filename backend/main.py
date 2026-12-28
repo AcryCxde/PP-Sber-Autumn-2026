@@ -940,6 +940,10 @@ async def execute_cli_run(
                     session, run_id, assistant_content=None, status=existing.status,
                     exit_code=exit_code, session_id=observed_session_id,
                 )
+                if routing is not None and failed_model is not None:
+                    await routing.record_provider_failure(session, failed_model)
+                    await session.commit()
+                    routing.request_check()
                 return finalization.terminal_event
             if runtime_phase is not None and run_status == "completed":
                 try:
@@ -952,7 +956,11 @@ async def execute_cli_run(
                         except (AnalysisFailure, ValueError):
                             # Keep the durable draft when independent review is incomplete.
                             await session.rollback()
-                            await lock_workflow_finalization(session, run_id)
+                            locked = await lock_workflow_finalization(session, run_id)
+                            if locked is not None and locked[0].status in TERMINAL_RUN_STATUSES:
+                                finalization = await finalize_run(session, run_id, assistant_content=None,
+                                    status=locked[0].status, exit_code=exit_code, session_id=observed_session_id)
+                                return finalization.terminal_event
                             await complete_workflow_phase(session, run_id, workflow_output or "")
                 except AnalysisFailure as error:
                     await session.rollback()
@@ -1101,6 +1109,7 @@ async def execute_cli_run(
         while error_code is None:
             result_event = normalized_event("result")
             has_result = False
+            pending_background: set[str] = set()
             questions.clear()
             unresolved_question_calls: list[NormalizedEvent] = []
             tool_calls.clear()
@@ -1129,6 +1138,16 @@ async def execute_cli_run(
                         async with app_state.database.session() as session:
                             await observe_runtime_event(session, run_id, event_data)
                             await session.commit()
+                    if event_type == "background_tasks" and runtime_phase == "options":
+                        task_id = event_data.get("task_id")
+                        if event_data.get("subtype") == "task_started" and isinstance(task_id, str) and event_data.get("is_backgrounded") in (True, "True"):
+                            pending_background.add(task_id)
+                        elif event_data.get("subtype") == "task_notification" and isinstance(task_id, str):
+                            pending_background.discard(task_id)
+                        elif event_data.get("subtype") == "background_tasks_changed" and isinstance(event_data.get("tasks"), list):
+                            pending_background = {task["task_id"] for task in event_data["tasks"]
+                                if isinstance(task, dict) and isinstance(task.get("task_id"), str)}
+                        continue
                     if event_type == "api_error":
                         model_failed = model_failed or provider_failure(event_data.get("api_error"), event_data.get("content"))
                         continue
@@ -1235,6 +1254,8 @@ async def execute_cli_run(
                     if event_type == "result":
                         if runtime_phase is not None and event_data.get("parent_tool_use_id"):
                             continue
+                        if runtime_phase == "options" and pending_background and not event_data.get("is_error"):
+                            continue  # foreground result, not the terminal of the still-running turn
                         if runtime_phase == "options" and has_result:
                             raise ComparisonFailure("conflicting_finals")
                         result_event = event_data

@@ -46,6 +46,12 @@ def comparison_case(case):
     elif case == 'duplicate_option':
         content['options'][1]['id'] = 'A'
     text = frame(content)
+    if case == 'split_field':
+        return [PROGRESS, '"private_unexpected_field"', ': "SENSITIVE_MODEL_DATA"'], '"private_unexpected_field"\n: "SENSITIVE_MODEL_DATA"'
+    if case == 'yaml':
+        return [PROGRESS, 'private_unexpected_field: SENSITIVE_MODEL_DATA\noptions:\n- id: A'], ''
+    if case == 'ordinary_progress':
+        return [PROGRESS, 'Сравниваю варианты для CoreTeams', 'Проверяю тариф [Стандарт]', text], text
     if case in {'bare_object', 'bare_array', 'fenced', 'mismarked', 'malformed_unmarked', 'split_unmarked', 'ambiguous_prefix', 'ambiguous_terminal', 'unbraced_field'}:
         raw = '{"private_unexpected_field":"SENSITIVE_MODEL_DATA"}'
         if case == 'unbraced_field':
@@ -102,7 +108,7 @@ CATEGORIES = {
     'mismarked': 'bad_frame', 'malformed_unmarked': 'bad_frame', 'split_unmarked': 'bad_frame',
     'ambiguous_terminal': 'bad_frame', 'unbraced_field': 'bad_frame',
     'ambiguous_prefix': 'bad_frame', 'missing_result': 'missing_frame', 'error_result': 'bad_frame',
-    'race_after_rollback': 'unsafe_execution',
+    'race_after_rollback': 'unsafe_execution', 'split_field': 'bad_frame', 'yaml': 'missing_frame',
 }
 
 
@@ -112,7 +118,8 @@ CATEGORIES = {
                                  'duplicate_key', 'bad_frame', 'multiple', 'stale', 'unsafe',
                                  'bare_object', 'bare_array', 'fenced', 'mismarked', 'malformed_unmarked',
                                  'split_unmarked', 'ambiguous_prefix', 'ambiguous_terminal', 'race_after_rollback',
-                                 'unbraced_field', 'terminal_only', 'null_final', 'empty_final', 'whitespace_final'])
+                                 'unbraced_field', 'terminal_only', 'null_final', 'empty_final', 'whitespace_final',
+                                 'split_field', 'yaml', 'ordinary_progress', 'background_result'])
 def test_options_root_contract_persists_progress_and_atomic_result(tmp_path, monkeypatch, caplog, runtime, case):
     _exercise(tmp_path, monkeypatch, caplog, runtime, case)
 
@@ -206,7 +213,12 @@ def _exercise(tmp_path, monkeypatch, caplog, runtime, case):
             messages.append(json.dumps({'type': 'assistant', 'message': {'content': [
                 {'type': 'tool_use', 'id': 'forbidden', 'name': 'Bash', 'input': {'command': 'SENSITIVE_MODEL_DATA'}},
             ]}}))
-        result = [lines[0], *children, *messages, lines[-1]]
+        background = []
+        if case == 'background_result':
+            background = [json.dumps({'type': 'system', 'subtype': 'task_started', 'task_id': 'bg', 'is_backgrounded': True}),
+                claude_lines('INTERMEDIATE_RESULT')[-1],
+                json.dumps({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bg'})]
+        result = [lines[0], *children, *background, *messages, lines[-1]]
         if case == 'duplicate_result':
             result.append(lines[-1])
         return FakeProcess(result)
@@ -268,7 +280,7 @@ def _exercise(tmp_path, monkeypatch, caplog, runtime, case):
                 public_id = started['activeRunId']
                 done = wait_run(client, pid, public_id)
                 state = client.get(route).json()
-            success = case in {'success', 'combined', 'legacy_success', 'terminal_only', 'null_final', 'empty_final', 'whitespace_final'}
+            success = case in {'success', 'combined', 'legacy_success', 'terminal_only', 'null_final', 'empty_final', 'whitespace_final', 'ordinary_progress', 'background_result'}
             assert done['status'] == ('completed' if success else 'failed'), done
             assert calls == ['options']  # no hidden repair/team rerun
             run_route = f'/api/v2/projects/{pid}/runs/{public_id}'

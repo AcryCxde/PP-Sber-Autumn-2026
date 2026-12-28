@@ -23,7 +23,8 @@ def started() -> dict[str, JsonValue]:
 
 
 def result_row(seq: int, **fields: JsonValue) -> dict[str, JsonValue]:
-    return row(seq, "sdk", {"type": "result", "subtype": "success", "is_error": False, **fields})
+    return row(seq, "sdk", {"type": "result", "subtype": "success", "is_error": False,
+                            "comparison_terminal": True, **fields})
 
 
 def types(drafts: list[Draft]) -> list[str]:
@@ -109,6 +110,9 @@ def test_comparison_result_is_opt_in_root_only_and_stable() -> None:
     assert rows(*transcript) == drafts
     assert "PRIVATE_CHILD" not in str(drafts)
     assert types(rows(started(), root)) == ["run.started", "usage.reported"]
+    ordinary_child = rows(started(), child)
+    assert types(ordinary_child) == ["run.started", "usage.reported"]
+    assert "PRIVATE_CHILD" not in str(ordinary_child)
     late = rows(start, row(2, "turn_completed", {}), root)
     assert types(late) == ["run.started", "run.completed"]
 
@@ -127,6 +131,16 @@ def test_invalid_comparison_result_carries_no_raw_value(fields: dict[str, JsonVa
 def test_successful_empty_comparison_terminal_is_still_seen(value: JsonValue) -> None:
     drafts = rows(row(1, "turn_started", {"comparison_result": True}), result_row(2, result=value))
     assert drafts[-1].payload == {"text": value, "invalid": False}
+
+
+def test_intermediate_root_result_reports_usage_but_not_terminal_evidence() -> None:
+    drafts = rows(row(1, "turn_started", {"comparison_result": True}),
+                  result_row(2, comparison_terminal=False, result="INTERMEDIATE"),
+                  result_row(3, result="FINAL"))
+    assert types(drafts).count("usage.reported") == 2
+    assert [d.payload for d in drafts if d.type is EventType.COMPARISON_RESULT] == [
+        {"text": "FINAL", "invalid": False}
+    ]
 
 
 def test_duplicate_root_results_are_not_silently_discarded() -> None:

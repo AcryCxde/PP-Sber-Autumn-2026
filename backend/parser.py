@@ -107,6 +107,12 @@ def parse_event(raw: str) -> list[NormalizedEvent]:
             )
         ]
 
+    if event_type == "system" and event.get("subtype") in {
+        "task_started", "task_notification", "background_tasks_changed",
+    }:
+        return [normalized_event("background_tasks", subtype=event["subtype"],
+            task_id=event.get("task_id"), is_backgrounded=event.get("is_backgrounded"), tasks=event.get("tasks"))]
+
     if event_type == "assistant":
         if isinstance(event.get("error"), str):
             message = event.get("message")

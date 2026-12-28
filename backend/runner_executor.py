@@ -291,7 +291,11 @@ async def run_via_runner(
                         except (AnalysisFailure, ValueError):
                             # Keep the immutable draft, never turn a failed review into readiness.
                             await session.rollback()
-                            await lock_workflow_finalization(session, run_id)
+                            locked = await lock_workflow_finalization(session, run_id)
+                            if locked is not None and locked[0].status in TERMINAL_RUN_STATUSES:
+                                finalization = await finalize_run(session, run_id, assistant_content=None,
+                                    status=locked[0].status, exit_code=None, session_id=None)
+                                return finalization.terminal_event
                             await complete_workflow_phase(session, run_id, workflow_output or '')
                 except AnalysisFailure as error:
                     await session.rollback()
