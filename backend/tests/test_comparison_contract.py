@@ -50,10 +50,17 @@ def comparison_case(case):
         return [PROGRESS, '"private_unexpected_field"', ': "SENSITIVE_MODEL_DATA"'], '"private_unexpected_field"\n: "SENSITIVE_MODEL_DATA"'
     if case == 'yaml':
         return [PROGRESS, 'private_unexpected_field: SENSITIVE_MODEL_DATA\noptions:\n- id: A'], ''
+    if case in {'inline_object', 'inline_field', 'inline_array', 'inline_fence'}:
+        raw = {'inline_object': 'Сравнение вариантов: {"private_unexpected_field":"SENSITIVE_MODEL_DATA"}',
+               'inline_field': 'Сравнение вариантов: "private_unexpected_field":"SENSITIVE_MODEL_DATA"',
+               'inline_array': 'Сравнение вариантов: ["SENSITIVE_MODEL_DATA"]',
+               'inline_fence': 'Сравнение вариантов: ```json SENSITIVE_MODEL_DATA'}[case]
+        return [PROGRESS, raw], text
     if case == 'ordinary_progress':
         return [PROGRESS, 'Сравниваю варианты для CoreTeams', 'Проверяю тариф [Стандарт]',
                 'Статус: проверяю источники', 'Прогресс: сравниваю варианты',
-                'Status: checking sources', 'Progress: comparing options', text], text
+                'Status: checking sources', 'Progress: comparing options',
+                'Статус: сравниваю 3 варианта', 'Progress: comparing 3 options (50%) — checking.', text], text
     if case in {'bare_object', 'bare_array', 'fenced', 'mismarked', 'malformed_unmarked', 'split_unmarked', 'ambiguous_prefix', 'ambiguous_terminal', 'unbraced_field'}:
         raw = '{"private_unexpected_field":"SENSITIVE_MODEL_DATA"}'
         if case == 'unbraced_field':
@@ -111,6 +118,7 @@ CATEGORIES = {
     'ambiguous_terminal': 'bad_frame', 'unbraced_field': 'bad_frame',
     'ambiguous_prefix': 'bad_frame', 'missing_result': 'missing_frame', 'error_result': 'bad_frame',
     'race_after_rollback': 'unsafe_execution', 'split_field': 'bad_frame', 'yaml': 'missing_frame',
+    'inline_object': 'bad_frame', 'inline_field': 'bad_frame', 'inline_array': 'bad_frame', 'inline_fence': 'bad_frame',
 }
 
 
@@ -121,7 +129,8 @@ CATEGORIES = {
                                  'bare_object', 'bare_array', 'fenced', 'mismarked', 'malformed_unmarked',
                                  'split_unmarked', 'ambiguous_prefix', 'ambiguous_terminal', 'race_after_rollback',
                                  'unbraced_field', 'terminal_only', 'null_final', 'empty_final', 'whitespace_final',
-                                 'split_field', 'yaml', 'ordinary_progress', 'background_result'])
+                                 'split_field', 'yaml', 'ordinary_progress', 'background_result',
+                                 'inline_object', 'inline_field', 'inline_array', 'inline_fence'])
 def test_options_root_contract_persists_progress_and_atomic_result(tmp_path, monkeypatch, caplog, runtime, case):
     _exercise(tmp_path, monkeypatch, caplog, runtime, case)
 

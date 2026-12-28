@@ -246,9 +246,9 @@ class Translator:
             run.team_started.add(parent)
             self._team_event(out, run_id, run, "started", parent, run.roles[parent])
         if msg.get("type") == "result":
-            if run.comparison_result and parent is not None:
-                return  # comparison child results are not root terminal authority
             out.drafts.append(usage_draft(self._project_id, event))
+            if run.comparison_result and parent is not None:
+                return  # child usage is retained, but never root terminal authority
             if run.comparison_result and msg.get("comparison_terminal") is True:
                 text = msg.get("result")
                 invalid = (

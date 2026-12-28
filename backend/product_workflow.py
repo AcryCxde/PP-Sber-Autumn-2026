@@ -369,9 +369,15 @@ def _comparison_output(output: str, *, required: bool) -> tuple[str, ComparisonC
 
 def _structured_comparison_text(text: str) -> bool:
     """Recognize structured candidates, not ordinary product names/bracket labels."""
+    # Inline structured syntax is private too, even behind an ordinary prose prefix.
+    if (any(token in text for token in ('{', '}', '```', '~~~'))
+            or re.search(r'["\u201c][^"\u201d\n]+["\u201d]\s*:', text)
+            or re.search(r'\[\s*(?:["\u201c\d\[{\]-]|true\b|false\b|null\b)', text, re.IGNORECASE)):
+        return True
     for line in text.splitlines():
         narration = re.fullmatch(r'\s*(?:Статус|Прогресс|Status|Progress)\s*:\s*(.+)', line, re.IGNORECASE)
-        if narration and re.fullmatch(r'[^\W\d_]+(?:[ -][^\W\d_]+)+[.!…]?', narration[1]):
+        if (narration and re.fullmatch(r'[^\W\d_][\w\s.,!?…()/%\[\]–—-]*', narration[1])
+                and re.search(r'\s+\S', narration[1]) and '_' not in narration[1]):
             continue  # explicit narration labels, never arbitrary keys or structured values
         if re.search(
             r'(?i)^\s*(?:[{}\[\]]|```|~~~|CORETEAMS?[_ -]+[A-Z_]+\b|'

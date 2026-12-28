@@ -105,8 +105,11 @@ def test_comparison_result_is_opt_in_root_only_and_stable() -> None:
     child = result_row(2, parent_tool_use_id="child", result="PRIVATE_CHILD")
     transcript = (start, child, root, row(4, "turn_completed", {}))
     drafts = rows(*transcript)
-    assert types(drafts) == ["run.started", "usage.reported", "comparison.result", "run.completed"]
-    assert drafts[2].payload == {"text": "CORETEAMS_COMPARISON {}", "invalid": False}
+    assert types(drafts) == [
+        "run.started", "usage.reported", "usage.reported", "comparison.result", "run.completed"
+    ]
+    assert drafts[1].payload == USAGE_NULL  # child accounting matches the diagnostic fold
+    assert drafts[3].payload == {"text": "CORETEAMS_COMPARISON {}", "invalid": False}
     assert rows(*transcript) == drafts
     assert "PRIVATE_CHILD" not in str(drafts)
     assert types(rows(started(), root)) == ["run.started", "usage.reported"]
