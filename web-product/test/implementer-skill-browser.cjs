@@ -75,13 +75,38 @@ const skillPath = `/api/v2/projects/${receipt.projectId}/runs/${receipt.runId}/a
       await implementerRole.check();
       assert(await implementerRole.isChecked());
       assert(!(await ownerRole.isChecked()));
-      assert(await page.evaluate(async () => {
+      const current = await page.evaluate(async () => {
         const { KEY } = await import("/src/domain.ts");
         const draft = JSON.parse(localStorage.getItem(`${KEY}:implementer-fixture`));
-        return draft.projects[0].team.includes("implementer");
-      }));
+        return draft.projects[0];
+      });
+      assert.equal(current.workflow, "facilitated");
+      assert.equal(current.workflowVersion, 2);
+      assert.equal(current.persona, "implementer");
+      assert(current.team.includes("implementer"));
+      const goal = "Уточнить условия испытания неизменяемого робота";
       await page.getByLabel("Название проекта").fill("Новая проверка площадки");
-      await page.getByLabel("Какую задачу нужно решить?").fill("Уточнить условия испытания неизменяемого робота");
+      await page.getByLabel("Какую задачу нужно решить?").fill(goal);
+      const discuss = page.getByRole("button", { name: "Обсудить с фасилитатором", exact: true });
+      await discuss.waitFor();
+      assert(await discuss.isEnabled());
+      assert.equal(await page.getByRole("button", { name: "К выбору команды" }).count(), 0);
+
+      // Only a previously saved legacy draft uses the manual team and plan screens.
+      const legacyTitle = "Сохранённая проверка площадки";
+      await page.evaluate(async title => {
+        const { KEY, newProject } = await import("/src/domain.ts");
+        const key = `${KEY}:implementer-fixture`;
+        const draft = JSON.parse(localStorage.getItem(key));
+        draft.projects.push({ ...newProject(), title });
+        localStorage.setItem(key, JSON.stringify(draft));
+      }, legacyTitle);
+      await page.reload();
+      await page.getByRole("button").filter({ hasText: legacyTitle }).click();
+      assert(await ownerRole.isChecked());
+      await implementerRole.check();
+      assert(await implementerRole.isChecked());
+      await page.getByLabel("Какую задачу нужно решить?").fill(goal);
       await page.getByRole("button", { name: "К выбору команды" }).click();
       await page.getByRole("heading", { name: /Выберите команду/ }).waitFor();
       assert.equal(await page.getByText("Какое решение вы хотите принять или что получить?", { exact: true }).count(), 0);
@@ -161,7 +186,7 @@ const skillPath = `/api/v2/projects/${receipt.projectId}/runs/${receipt.runId}/a
       } }]);
       assert.deepEqual(errors, []);
       await context.close();
-      console.log(`PASS implementer ZIP ${width}: approved historical version, no manual inputs, retry, draft, unchanged download after reload, one question visible at a time`);
+      console.log(`PASS implementer ZIP ${width}: V2 facilitation, legacy preparation, approved historical version, no manual inputs, retry, draft, unchanged download after reload, one question visible at a time`);
     }
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as domain from "../src/domain.ts";
 import { CtfApi } from "../src/api.ts";
 import { parseTeam } from "../src/team.ts";
-import { parseWorkflow, mergeWorkflow, workflowActionBody, type WorkflowState } from "../src/workflow.ts";
+import { decisionLabel, parseWorkflow, mergeWorkflow, workflowActionBody, workflowStatus, type WorkflowState } from "../src/workflow.ts";
 
 const sourceId = "source:12345678-1234-1234-1234-123456789abc";
 const source = () => ({ id: sourceId, title: "Публичный источник", url: "https://example.org/article",
@@ -25,6 +25,24 @@ const state = (): WorkflowState => ({ workflowVersion: 2, revision: 3, phase: "a
       { id: "B", title: "Второй", summary: "Быстрее", eligible: true, reason: "Допустим", tradeoffs: ["Дороже"] },
       { id: "C", title: "Недоступный", summary: "Нет доступа", eligible: false, reason: "Не хватает условий", tradeoffs: [] }],
     recommendedOptionId: "A", sourceIds: [] }, selection: null, clarifications: null, history: [] });
+
+test("pending user decisions take precedence over a completed technical run", () => {
+  assert.equal(workflowStatus(state(), "completed"), "Выберите вариант");
+  assert.equal(workflowStatus({ ...state(), phase: "awaiting_clarifications" }, "completed"), "Подтвердите уточнения");
+  assert.equal(workflowStatus({ ...state(), phase: "preparation" }, "waiting_for_input"), "Нужен ваш ответ");
+  assert.equal(workflowStatus({ ...state(), phase: "preparation" }, "completed"), "Согласуйте план");
+  assert.equal(workflowStatus({ ...state(), comparison: { ...state().comparison!, recommendedOptionId: null } }), "Нет подходящих вариантов");
+});
+
+test("decision history uses server event names and never borrows a title from a newer comparison", () => {
+  const { comparison } = state();
+  const selection = { type: "option_chosen", selection: { optionId: "B", optionsVersion: 1 } };
+  assert.equal(decisionLabel(selection, comparison), "Выбран вариант «Второй»");
+  assert.equal(decisionLabel(selection, { ...comparison!, version: 2 }), "Выбран вариант B");
+  assert.equal(decisionLabel({ type: "requirements_changed", text: "До 10 рублей" }, comparison), "Новые требования · До 10 рублей");
+  assert.equal(decisionLabel({ type: "discussion", message: "Почему?" }, comparison), "Обсуждение · Почему?");
+  assert.equal(decisionLabel({ type: "clarifications_confirmed", clarifications: { withoutAdditional: true } }, comparison), "Продолжили без уточнений");
+});
 
 test("workflow comparison requires explicit eligible selection, never auto-selects recommendation or lone option", () => {
   const parsed = parseWorkflow(state());

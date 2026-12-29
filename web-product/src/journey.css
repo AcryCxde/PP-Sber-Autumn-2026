@@ -67,7 +67,8 @@
   gap: 12px;
 }
 .journey-totals div {
-  padding: 12px;
+  padding: 12px 10px;
+  overflow-wrap: anywhere;
   background: #f7f8f4;
   border-radius: 10px;
 }
@@ -101,6 +102,14 @@
   padding: 10px;
   border-bottom: 1px solid var(--line);
   text-align: left;
+  vertical-align: top;
+}
+.journey-table-wrap details {
+  min-width: 13rem;
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+  overflow-wrap: anywhere;
 }
 .journey-delta {
   overflow: auto;

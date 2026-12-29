@@ -6,8 +6,9 @@ const { readFile } = require("node:fs/promises");
 
 const URL = process.env.FIXTURE_URL || "http://127.0.0.1:4191";
 const stamp = "2026-12-04T17:00:00Z";
-const artifact = { id: "csv-a1", documentId: "result", stageId: "result", version: 1, title: "Итог CSV", content: "# Правила импорта", saved: true, savedAt: stamp,
-  file: { name: "result.md", sizeBytes: Buffer.byteLength("# Правила импорта"), contentType: "text/markdown", downloadUrl: "/api/runs/exec-csv-1/events/3/file" } };
+const content = "# Правила импорта\n\n| Поле | Тип |\n| --- | --- |\n| **Имя** | Текст |\n\n<em>Данные из файла</em>\n\n![Пример](/preview.png)";
+const artifact = { id: "csv-a1", documentId: "result", stageId: "result", version: 1, title: "Итог CSV", content, saved: true, savedAt: stamp,
+  file: { name: "result.md", sizeBytes: Buffer.byteLength(content), contentType: "text/markdown", downloadUrl: "/api/runs/exec-csv-1/events/3/file" } };
 const first = { id: "csv-run-1", revision: 1, status: "completed", stageId: "result", messages: [], artifacts: [artifact] };
 const recent = { ...first, id: "csv-run-2", artifacts: [{ ...artifact, id: "csv-a2", version: 2 }] };
 const zip = Buffer.from([80, 75, 5, 6, ...Array(18).fill(0)]);
@@ -61,6 +62,10 @@ const skillPath = `/api/v2/projects/${receipt.projectId}/runs/${receipt.runId}/a
         await page.getByRole("button").filter({ hasText: "Проект проверки заявок" }).click();
         await skill.getByText(/Сначала сохраните и согласуйте/).waitFor(); // current v2 is unapproved
         await page.getByLabel("Версия артефакта").selectOption(artifact.id);
+        const preview = page.locator(".artifact .document");
+        assert.equal(await preview.locator("table td strong").innerText(), "Имя");
+        assert.equal(await preview.locator("em, img").count(), 0, "Raw HTML and embedded images stay inert");
+        assert.equal(await preview.evaluate(el => el.scrollWidth <= el.clientWidth), true);
       };
       const download = async () => {
         const event = page.waitForEvent("download");

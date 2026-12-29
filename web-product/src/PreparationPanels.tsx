@@ -1,5 +1,6 @@
 import type { Run } from "./domain.ts";
 import type { Research } from "./preparation.ts";
+import { MessageMarkdown } from "./MessageMarkdown.tsx";
 
 export function PreliminaryAnalysisPanel({ run }: { run?: Run }) {
   const analysis = run?.preliminaryAnalysis;
@@ -9,7 +10,7 @@ export function PreliminaryAnalysisPanel({ run }: { run?: Run }) {
     <h3>{analysis.state === "partial" ? "Частичный разбор вводных" : "Разбор вводных готов"}</h3>
     {([["Что удалось выяснить", analysis.findings], ["Возможные подходы", analysis.approaches],
       ["Допущения", analysis.assumptions], ["Что пока неизвестно", analysis.unknowns]] as const).map(([title, items]) =>
-      <div key={title}><h4>{title}</h4>{items.length ? <ul>{items.map(text => <li key={text}>{text}</li>)}</ul> : <p className="muted">Не указано в разборе.</p>}</div>)}
+      <div key={title}><h4>{title}</h4>{items.length ? <ul>{items.map(text => <li key={text}><MessageMarkdown text={text} /></li>)}</ul> : <p className="muted">Не указано в разборе.</p>}</div>)}
     {analysis.externalClaims.length ? <details><summary>Основания выводов</summary><ul>
       {analysis.externalClaims.map((claim, i) => <li key={i}>Вывод {claim.findingIndex + 1}: <q>{claim.quote}</q>
         <small> · {run.research?.sources.find(s => s.id === claim.sourceId)?.title || claim.sourceId}</small></li>)}

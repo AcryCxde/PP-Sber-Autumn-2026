@@ -95,12 +95,37 @@ async function scenario(browser, width, implementer) {
     assert.equal(await page.getByRole("button", { name: "Скачать результат", exact: true }).isEnabled(), true, "Intermediate comparison remains downloadable");
     assert.equal(await page.getByRole("button", { name: "Согласовать результат", exact: true }).isDisabled(), true, "Intermediate source is not an approved final result");
     await page.getByTestId("choose-option-B").click();
-    await page.getByTestId("confirm-without-clarifications").waitFor();
+    const proceed = page.getByTestId("confirm-without-clarifications");
+    await proceed.waitFor();
+    // Measure before a click or focus can scroll the next action into view.
+    const layout = await proceed.evaluate(button => {
+      const thread = button.closest(".chat-thread");
+      const header = thread.closest(".conversation").querySelector(".chat-header");
+      const status = header.querySelector(".status-pill");
+      const title = header.querySelector("h2").getBoundingClientRect();
+      const pill = status.getBoundingClientRect();
+      const frame = thread.getBoundingClientRect();
+      const action = button.getBoundingClientRect();
+      return {
+        status: status.innerText.trim(),
+        separated: title.right <= pill.left || pill.right <= title.left || title.bottom <= pill.top || pill.bottom <= title.top,
+        fits: action.top >= frame.top && action.bottom <= frame.top + thread.clientHeight &&
+          action.left >= frame.left && action.right <= frame.left + thread.clientWidth,
+        overflow: thread.scrollWidth - thread.clientWidth,
+      };
+    });
+    assert.equal(layout.status, "Подтвердите уточнения", "The header shows the next decision after selection");
+    assert(layout.separated, "The status must not cover the conversation title");
+    assert(layout.fits, "Continue without clarifications must be fully visible inside the conversation");
+    assert.equal(layout.overflow, 0, "No horizontal scroll inside the conversation");
     await page.reload();
     await page.getByRole("button").filter({ hasText: `Сравнить сервисы ${width}` }).click();
     await page.getByTestId("confirm-without-clarifications").waitFor();
     state = await (await page.request.get(statePath)).json();
     assert.equal(state.selectedOptionId, "B");
+    const chosen = state.comparison.options.find(option => option.id === "B");
+    const history = await page.getByTestId("workflow-panel").locator("details ol li").allTextContents();
+    assert(history.includes(`Выбран вариант «${chosen.title}»`), "Decision history identifies the selected option after reload");
     await page.getByLabel("Уточнения к вариантам").fill("Сохранить выгрузку отчётов в исходном формате");
     await page.getByTestId("confirm-clarifications").click();
     await page.locator(".artifact-head").getByRole("heading", { name: "Обоснование варианта Б", exact: true }).waitFor();

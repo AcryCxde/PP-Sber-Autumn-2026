@@ -128,5 +128,48 @@ export const workflowPhaseLabel: Record<WorkflowState["phase"], string> = {
   preparation: "Первичный разбор и план", plan_accepted: "План принят", understanding_running: "Разбираем задачу",
   understanding_ready: "Разбор задачи готов", options_running: "Сравниваем варианты", awaiting_selection: "Выберите вариант",
   additional_running: "Выполняем дополнительный этап", additional_ready: "Этап готов — продолжите принятый план",
-  awaiting_clarifications: "Подтвердите уточнения", result_running: "Готовим итоговый результат", result_ready: "Итоговый результат готов", blocked: "Работа остановлена — проверьте состояние",
+  awaiting_clarifications: "Подтвердите уточнения", result_running: "Готовим итоговый результат", result_ready: "Документ сформирован", blocked: "Этап не завершён",
 };
+
+// A completed run can still leave the user with a decision to make.
+export function workflowStatus(state: WorkflowState, runStatus?: string): string {
+  if (state.phase === "preparation") {
+    if (runStatus === "waiting_for_input" || runStatus === "clarification") return "Нужен ваш ответ";
+    if (runStatus === "failed") return "Ошибка подготовки";
+    if (runStatus === "completed" && state.planVersion) return "Согласуйте план";
+  }
+  if (state.phase === "awaiting_selection" && state.comparison?.recommendedOptionId === null)
+    return "Нет подходящих вариантов";
+  return workflowPhaseLabel[state.phase];
+}
+
+export function decisionLabel(item: Record<string, unknown>, comparison: Comparison | null): string {
+  switch (item.type) {
+    case "plan_accepted": return "План принят";
+    case "work_started": return "Этап запущен";
+    case "phase_completed": return "Этап завершён";
+    case "option_chosen":
+    case "option_selected": {
+      const selected = obj(item.selection) ? item.selection : item;
+      if (!text(selected.optionId)) return "Вариант выбран";
+      // The same option ID may belong to a different solution after a revision.
+      const option = comparison?.version === selected.optionsVersion
+        ? comparison?.options.find(o => o.id === selected.optionId) : undefined;
+      return option ? `Выбран вариант «${option.title}»` : `Выбран вариант ${selected.optionId}`;
+    }
+    case "clarifications_confirmed":
+      if (!obj(item.clarifications)) return "Уточнения подтверждены";
+      return item.clarifications.withoutAdditional === true ? "Продолжили без уточнений"
+        : text(item.clarifications.text) ? `Уточнения · ${item.clarifications.text}` : "Уточнения подтверждены";
+    case "discussion":
+    case "options_discussed": return text(item.message) ? `Обсуждение · ${item.message}` : "Варианты обсуждены";
+    case "requirements_changed":
+    case "requirements_revised": {
+      const updated = item.text ?? item.requirements;
+      return text(updated) ? `Новые требования · ${updated}` : "Требования изменены";
+    }
+    case "result_revision_requested": return text(item.text) ? `Запрошена доработка · ${item.text}` : "Запрошена доработка";
+    case "result_review": return "Проверка результата сохранена";
+    default: return text(item.message) ? item.message : "Сохранено действие";
+  }
+}

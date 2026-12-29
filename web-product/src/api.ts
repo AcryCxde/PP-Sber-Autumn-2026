@@ -1,6 +1,7 @@
 import { parseRun, parseApproval, type Artifact, type OutputFormat, type Run, type Project } from "./domain.ts";
 import { parseTeam, type Team, type TeamOperation } from "./team.ts";
 import { parseWorkflow, type WorkflowState, type WorkflowOperation } from "./workflow.ts";
+import type { Research } from "./preparation.ts";
 import type { EventName, Fields } from "./journey.ts";
 import { parseSkillReceipt, skillRoute, type SkillReceipt, type SkillRules, type SkillTarget } from "./csvSkill.ts";
 import { parseImplementerSkillReceipt, type ImplementerSkillReceipt } from "./implementerSkill.ts";
@@ -18,6 +19,7 @@ const routingErrors = new Map([
 export type ProductCapabilities = {
   outputFormats: Record<OutputFormat, boolean>;
   downloadFormats?: ResultFormat[];
+  research?: Research["capabilities"];
 };
 export function parseCapabilities(value: unknown): ProductCapabilities {
   const formats = value && typeof value === "object" && "outputFormats" in value
@@ -26,7 +28,14 @@ export function parseCapabilities(value: unknown): ProductCapabilities {
       typeof formats.md !== "boolean" || typeof formats.docx !== "boolean")
     throw new Error("Сервис вернул несовместимый список форматов");
   const downloadFormats = parseDownloadFormats(value);
-  return { outputFormats: { md: formats.md, docx: formats.docx }, ...(downloadFormats ? { downloadFormats } : {}) };
+  const parsed: ProductCapabilities = { outputFormats: { md: formats.md, docx: formats.docx }, ...(downloadFormats ? { downloadFormats } : {}) };
+  const research = value && typeof value === "object" && "research" in value ? value.research : undefined;
+  const valid = (v: unknown) => v === "configured" || v === "denied" || v === "unavailable";
+  if (research && typeof research === "object" && "search" in research && "read" in research &&
+      valid(research.search) && valid(research.read)) {
+    parsed.research = { search: research.search, read: research.read };
+  }
+  return parsed;
 }
 // Only explicit, non-ambiguous request rejections release the persisted operation.
 // In particular 409 may describe a previously applied idempotent request; refresh

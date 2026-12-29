@@ -236,6 +236,10 @@ test("output format survives payload, migration and verified export parsing", ()
     outputFormats: { md: true, docx: false },
   });
   assert.throws(() => parseCapabilities({ outputFormats: { md: true } }));
+  const research = { search: "unavailable", read: "denied" };
+  const outputFormats = { md: true, docx: false };
+  assert.deepEqual(parseCapabilities({ outputFormats, research }), { outputFormats, research });
+  assert.deepEqual(parseCapabilities({ outputFormats, research: { search: "unknown" } }), { outputFormats });
   const project = newProject();
   project.outputFormat = "docx";
   assert.equal(projectPayload(project).outputFormat, "docx");

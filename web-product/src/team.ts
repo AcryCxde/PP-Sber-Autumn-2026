@@ -1,3 +1,5 @@
+import type { Run } from "./domain.ts";
+
 export type Team = {
   schemaVersion: 1; revision: number;
   agents: { id: string; version: number; name: string; registration: "requested" | "available" | "failed"; reason: "registration_failed" | "runtime_unavailable" | null }[];
@@ -24,3 +26,59 @@ export function parseTeam(value: unknown): Team {
   return value as Team;
 }
 export const teamStatusLabel: Record<TeamStatus, string> = { sent: "Задание отправлено", working: "В работе", paused: "Приостановлено", returned: "Ответ получен, ещё не принят", accepted: "Вклад принят", failed: "Ошибка", cancelled: "Отменено", outcome_unknown: "Исход не подтверждён" };
+
+type ActivityRun = Pick<Run, "id" | "stageId" | "messages" | "roleEvents" | "retryAttemptId" | "retryCount" | "status">;
+
+// ProductRun.id is stable across retries. The team ledger uses Run.id instead.
+// backend/product.py projects this UUID into message and event IDs in link order.
+// Ignore free text, client-generated IDs and unrecognised shapes.
+const projectedId = /^([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):(user|end|\d+)$/i;
+
+function lastAttempt(run: ActivityRun) {
+  if (run.retryAttemptId) return run.retryAttemptId;
+  const ids = new Set<string>();
+  for (const message of run.messages) {
+    const match = projectedId.exec(message.id);
+    if (!match) continue;
+    const [, id, suffix] = match;
+    const expected = suffix === "user" ? "user" : suffix === "end" ? "system" : "facilitator";
+    if (message.role === expected) ids.add(id);
+  }
+  // An old snapshot may already have the retry count but no messages from the
+  // new attempt. Never present assignments from the previous attempt as active.
+  if (ids.size >= (run.retryCount ?? 0) + 1) return [...ids].at(-1);
+  const events = new Set<string>();
+  for (const event of run.roleEvents ?? []) {
+    const match = projectedId.exec(event.id);
+    if (match && /^\d+$/.test(match[2])) events.add(match[1]);
+  }
+  if (events.size >= (run.retryCount ?? 0) + 1 && [...ids].every(id => events.has(id))) {
+    return [...events].at(-1);
+  }
+}
+
+export function teamActivity(team?: Team, run?: ActivityRun) {
+  const attempt = run && lastAttempt(run);
+  const linked = team?.assignments.filter(a => run && a.stageId === run.stageId &&
+    (a.runId === attempt || (!run.retryCount && a.runId === run.id))) ?? [];
+  const scope = !linked.length ? "project" : run?.retryCount ? "retry" : "run";
+  const assignments = (linked.length ? linked : team?.assignments ?? []).map(a => ({
+    ...a,
+    name: team?.agents.find(agent => agent.id === a.agentId && agent.version === a.agentVersion)?.name ?? "Участник",
+    label: a.state === "working" && (scope === "project" || run?.status !== "running")
+      ? "Работа начата" : teamStatusLabel[a.state],
+  }));
+  // Prefer the ledger's sequence over client time or event timestamps.
+  const ordered = new Map(assignments.map(a => [a.id, a]));
+  for (const event of team?.roleEvents ?? []) {
+    const assignment = ordered.get(event.assignmentId);
+    if (!assignment) continue;
+    ordered.delete(assignment.id);
+    ordered.set(assignment.id, assignment);
+  }
+  const latest = new Map<string, typeof assignments[number]>();
+  for (const a of [...ordered.values()].reverse()) {
+    if (!latest.has(a.agentId)) latest.set(a.agentId, a);
+  }
+  return { scope, assignments, latest: [...latest.values()] };
+}

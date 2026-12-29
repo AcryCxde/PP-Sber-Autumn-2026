@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ApiError, CtfApi, recoverRejectedOperation, assertDraftCurrent, draftStorageChanged,
   type ProductCapabilities,
@@ -6,8 +6,9 @@ import {
 import { FacilitatorQuestions } from "./FacilitatorQuestions.tsx";
 import { PreliminaryAnalysisPanel, SourceEvidencePanel } from "./PreparationPanels.tsx";
 import { WorkflowPanel } from "./WorkflowPanel.tsx";
-import { RegisteredTeamPanel } from "./RegisteredTeamPanel.tsx";
-import { workflowActionBody, workflowPhaseLabel, type WorkflowState, type WorkflowAction } from "./workflow.ts";
+import { RegisteredTeamPanel, RegisteredTeamSummary, TeamUpdate } from "./RegisteredTeamPanel.tsx";
+import { MessageMarkdown } from "./MessageMarkdown.tsx";
+import { workflowActionBody, workflowStatus, type WorkflowState, type WorkflowAction } from "./workflow.ts";
 import { CsvSkillPanel } from "./CsvSkillPanel.tsx";
 import { ImplementerSkillPanel } from "./ImplementerSkillPanel.tsx";
 import { ResultDownload } from "./ResultDownload.tsx";
@@ -126,25 +127,6 @@ function bytes(n: number) {
       ? `${(n / 1024).toFixed(1)} КБ`
       : `${(n / 1048576).toFixed(1)} МБ`;
 }
-function Document({ content }: { content: string }) {
-  return (
-    <div className="document">
-      {content.split("\n").map((line, i) =>
-        line.startsWith("# ") ? (
-          <h3 key={i}>{line.slice(2)}</h3>
-        ) : line.startsWith("## ") ? (
-          <h4 key={i}>{line.slice(3)}</h4>
-        ) : line.startsWith("- ") ? (
-          <p className="document-item" key={i}>
-            • {line.slice(2)}
-          </p>
-        ) : (
-          <p key={i}>{line || "\u00a0"}</p>
-        ),
-      )}
-    </div>
-  );
-}
 function downloadText(a: Artifact) {
   const link = document.createElement("a"),
     url = URL.createObjectURL(
@@ -197,6 +179,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     ),
     [poll, setPoll] = useState(true);
   const previewOpener = useRef<HTMLElement | null>(null);
+  const threadRef = useRef<HTMLDivElement>(null);
   const [example] = useState(exampleProject);
   const p = sample ? example : projects.find((x) => x.id === activeId);
   const block = busy || Boolean(issue);
@@ -399,6 +382,8 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     setStageId(project.run?.stageId || project.stages[0].id);
     setStageChosen(false);
     setArtifactId("");
+    setDocumentId("");
+    setSideTab("artifacts");
     setError("");
     setNotice("");
     setPoll(true);
@@ -916,6 +901,45 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     ? p?.answerDraft?.answers || (p?.answerDraft?.text && run?.question?.questions.length === 1
       ? { [run.question.questions[0].text]: { selected: [], custom: p.answerDraft.text } } : {}) : {};
   const questionReady = isWaiting(run) && run?.progress?.stage !== "interrupted" && run?.progress?.stage !== "recovering";
+  const phase = p?.workflowState?.phase;
+  const hasPlan = Boolean(preparationRun?.facilitatorPlan);
+  const nextAction = p?.workflowState?.nextAction;
+  const teamSizeAtStart = phase === "plan_accepted" ? p?.registeredTeam?.agents.length : undefined;
+  // The comparison endpoint may include a diagnostic immediately before the
+  // final system notice. Never borrow an explanation from an earlier retry.
+  const beforeFailure = run?.status === "failed" && run.errorCode === "workflow_phase_invalid"
+    ? run.messages.at(-2) : undefined;
+  useLayoutEffect(() => {
+    const thread = threadRef.current;
+    if (!thread || view !== "workspace" || !phase || sample) return;
+    // Keep the new decision in view inside the conversation. Polls and typing
+    // must not move either the page or a user reading an older message.
+    const decision =
+      phase === "awaiting_clarifications" ? "[data-testid='confirm-without-clarifications']" :
+      phase === "preparation" && hasPlan ? "[data-testid='accept-facilitator-plan']" :
+      nextAction === "start_work" ? "[data-testid='workflow-start-work']" : undefined;
+    const selector =
+      run?.status === "failed" ? "[data-run-failure]" :
+      questionReady ? ".facilitator-question" :
+      decision ?? (phase === "preparation" ? "[data-testid='preliminary-analysis']" : ".workflow-panel");
+    const target = thread.querySelector<HTMLElement>(selector);
+    if (!target) return;
+    const rect = target.getBoundingClientRect();
+    const top = thread.getBoundingClientRect().top;
+    const offset = selector === decision
+      ? rect.bottom - top - thread.clientHeight + 16
+      : rect.top - top - 12;
+    thread.scrollTop += offset;
+    if (selector === decision && !document.activeElement?.matches("textarea, input, select")) {
+      // On narrow layouts there are two scroll containers. Align the whole
+      // panel in the page so both the input and its active action are visible.
+      const panel = thread.closest<HTMLElement>(".conversation");
+      const primary = phase === "awaiting_clarifications"
+        ? thread.querySelector<HTMLElement>(".workflow-panel .actions .primary") : null;
+      const visible = panel && panel.offsetHeight < window.innerHeight ? panel : primary ?? target;
+      visible.scrollIntoView({ block: "nearest", behavior: "instant" });
+    }
+  }, [view, p?.id, sample, phase, nextAction, run?.id, run?.status, run?.question?.id, questionReady, hasPlan, teamSizeAtStart]);
   useEffect(() => {
     if (!sample && view === "workspace" && sideTab === "artifacts" && a) {
       track(
@@ -947,7 +971,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
       : Math.max(answeredCount, lastAnswered) + 1;
   const statusLine = sample
     ? "Учебный пример · CTF не запускался"
-    : p?.workflowState ? workflowPhaseLabel[p.workflowState.phase]
+    : p?.workflowState ? workflowStatus(p.workflowState, run?.status)
     : run?.facilitation
       ? run.status === "completed" ? "План готов · исполнение не запущено" : `Подготовка · ${labels[run.status]}`
       : run
@@ -980,7 +1004,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
     setView("onboard");
   }
   function team() {
-    if (p?.workflowVersion === 2) return <RegisteredTeamPanel team={p.registeredTeam} runId={run?.id}
+    if (p?.workflowVersion === 2) return <RegisteredTeamPanel team={p.registeredTeam} run={run}
       disabled={block || Boolean(p.pending) || Boolean(p.workflowPending)} pending={Boolean(p.teamPending)} draft={p.competenceDraft || ""}
       onDraft={competenceDraft => patch({ competenceDraft })} onAdd={() => { void addTeamAgent(); }} />;
     if (preparing && !planAccepted) return <p className="muted">Сначала дождитесь плана фасилитатора и примите его. Затем выберите роли для исполнения.</p>;
@@ -1189,6 +1213,9 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                   <button type="button" className="nav-button" onClick={() => setSideTab("team")}>
                     <span className="nav-text"><strong>Команда проекта</strong></span>
                   </button>
+                  {p.workflowVersion === 2 ? (
+                    <RegisteredTeamSummary team={p.registeredTeam} run={run} />
+                  ) : <>
                   <p className="team-progress-caption">События текущего запуска</p>
                   {currentRoleEvents.length ? (
                     <ul>
@@ -1202,6 +1229,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                   ) : (
                     <p className="team-progress-waiting">Ожидаем события ролей текущего запуска. Выбор команды не подтверждает исполнение.</p>
                   )}
+                  </>}
                 </section>
               ) : null}
             </div>
@@ -1422,7 +1450,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           >
                             <span className="project-details">
                               <span className="project-status">
-                                {x.run
+                                {x.workflowState ? workflowStatus(x.workflowState, x.run?.status) : x.run
                                   ? labels[x.run.status]
                                   : x.step === 4
                                     ? "План подготовлен"
@@ -1588,6 +1616,10 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           <option value="public_allowed">Разрешить открытые источники</option>
                         </select>
                         <small className="muted">Внешний поиск использует только утверждённые публичные запросы. Вложения и текст задачи поисковому сервису не отправляются.</small>
+                        {p.sourcePolicy === "public_allowed" && capabilities.research &&
+                          (capabilities.research.search !== "configured" || capabilities.research.read !== "configured") ? (
+                          <small role="status" className="note">Сейчас сервис не может проверить открытые источники. Для анализа добавьте нужные сведения в материалы проекта.</small>
+                        ) : null}
                       </label> : null}
                       <label className="field">
                         <span className="field-label">Название проекта</span>
@@ -2089,7 +2121,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                       ) : null}
                     </div>
                   </div>
-                  {p.pending && !sample ? (
+                  {p.pending && !sample && !busy ? (
                     <div className="banner pending">
                       <span>
                         {p.pending.legacy || p.pending.action === "message"
@@ -2123,14 +2155,14 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           </span>
                           <div>
                             <h2>Диалог с фасилитатором</h2>
-                            <small>{preparing ? "Подготовка · до подтверждения команда не исполняет план" : "Работа над задачей"}</small>
+                            <small>{preparing ? planAccepted ? "Состав команды" : "Первичный разбор и план" : "Работа над задачей"}</small>
                           </div>
                         </div>
                         <span className="status-pill">
-                          {sample ? "Пример" : run ? labels[run.status] : "Не запущено"}
+                          {sample ? "Пример" : p.workflowState ? statusLine : run ? labels[run.status] : "Не запущено"}
                         </span>
                       </div>
-                      <div className="chat-thread" role="log" aria-label="История диалога">
+                      <div ref={threadRef} className="chat-thread" role="log" aria-label="История диалога">
                         {!run ? (
                           <div className="chat-message facilitator current">
                             <small>Ваш следующий шаг</small>
@@ -2159,18 +2191,13 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                     : "Сервис"}
                                 {sample ? " · учебный пример" : ""}
                               </small>
-                              <p>{m.text}</p>
+                              {m.role === "facilitator" ? <MessageMarkdown text={m.text} /> : <p>{m.text}</p>}
                             </article>
                           ))
                         )}
                         <PreliminaryAnalysisPanel run={preparationRun} />
-                        {p.workflowState ? <WorkflowPanel state={p.workflowState}
-                          disabled={block || sample || Boolean(p.workflowPending) || Boolean(p.pending)}
-                          text={p.workflowDraft?.optionsVersion === p.workflowState.optionsVersion ? p.workflowDraft.text : ""}
-                          onText={text => patch({ workflowDraft: { optionsVersion: p.workflowState!.optionsVersion, text } })}
-                          onAction={action => { void performWorkflow(action); }} /> : null}
-                        {p.workflowPending ? <div className="banner pending" role="status">
-                          <p>Исход действия не подтверждён. Повтор использует сохранённый ID и прежние данные; новый выбор не отправляется.</p>
+                        {p.workflowPending && !busy ? <div className="banner pending" role="status">
+                          <p>Ответ сервиса ещё не получен. Повтор отправит тот же запрос.</p>
                           <button className="secondary" disabled={block} onClick={() => { void performWorkflow(p.workflowPending!.body); }}>Повторить сохранённое действие</button>
                         </div> : null}
                         {isWaiting(run) && run?.question ? (
@@ -2192,7 +2219,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           <section className="facilitator-plan" aria-label="План фасилитатора">
                             <p className="section-kicker">ОСНОВА ПЛАНА · ПОДГОТОВКА</p>
                             <h3>{planAccepted ? "Принятый план" : "План готов к согласованию"}</h3>
-                            <p>{preparationRun.facilitatorPlan.summary}</p>
+                            <MessageMarkdown text={preparationRun.facilitatorPlan.summary} />
                             <h4>Что пока неизвестно</h4>
                             {preparationRun.facilitatorPlan.unknowns.length ? <ul>
                               {preparationRun.facilitatorPlan.unknowns.map((text, i) => <li key={i}>{text}</li>)}
@@ -2226,7 +2253,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                               } catch (e) { setError(e instanceof Error ? e.message : "Уточнение недоступно"); }
                             }}>Уточнить вводные и подготовить заново</button>
                         ) : null}
-                        {preparing && planAccepted ? (
+                        {preparing && planAccepted && (p.workflowVersion !== 2 || sideTab !== "team") ? (
                           <section className="facilitator-team" aria-label="Выбор команды">
                             {p.workflowVersion === 2 ? team() : <>
                             <h3>Выберите AI-роли перед исполнением</h3>
@@ -2248,6 +2275,13 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                             </>}
                           </section>
                         ) : null}
+                        {p.workflowVersion === 2 ? <TeamUpdate team={p.registeredTeam} run={run} /> : null}
+                        {p.workflowState && phase !== "preparation" ? <WorkflowPanel state={p.workflowState}
+                          nextStageTitle={p.stages.find(stage => stage.id === p.workflowState?.nextStageId)?.title}
+                          disabled={block || sample || Boolean(p.workflowPending) || Boolean(p.pending) || Boolean(p.teamPending)}
+                          text={p.workflowDraft?.optionsVersion === p.workflowState.optionsVersion ? p.workflowDraft.text : ""}
+                          onText={text => patch({ workflowDraft: { optionsVersion: p.workflowState!.optionsVersion, text } })}
+                          onAction={action => { void performWorkflow(action); }} /> : null}
                         {run?.progress ? (
                           <p className="note" role="status">
                             {run.progress.stage === "interrupted"
@@ -2271,12 +2305,22 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                           </p>
                         ) : null}
                         {run?.status === "failed" ? (
-                          <div className="error-note">
-                            <p>{run.errorCode?.startsWith("artifact_export_") || run.errorCode === "artifact_format_mismatch"
+                          <div className="error-note" data-run-failure role="alert">
+                            {run.errorCode === "workflow_phase_invalid" ? <>
+                              <p>{run.stageId === "options"
+                                ? "Сервис не смог сохранить сравнение вариантов. Разбор задачи доступен в предыдущем этапе."
+                                : "Сервис не смог принять результат этапа."}</p>
+                              {beforeFailure?.role === "facilitator" && <details>
+                                <summary>Последнее сообщение фасилитатора</summary>
+                                <MessageMarkdown text={beforeFailure.text} />
+                              </details>}
+                              {!run.retryAttemptId && <p>Повтор недоступен. Передайте код и номер запуска команде поддержки.</p>}
+                              <small>Код ошибки · {run.errorCode}<br />ID запуска · {run.id}</small>
+                            </> : <p>{run.errorCode?.startsWith("artifact_export_") || run.errorCode === "artifact_format_mismatch"
                               ? "Markdown сохранён, но итоговый файл сформировать не удалось."
                               : run.errorCode === "runner_preparation_unavailable"
                                 ? "Исполнитель пока не поддерживает безопасную подготовку. Попросите администратора обновить образ runner и повторите подготовку."
-                                : `Запуск завершился ошибкой. ID: ${run.id}.`}</p>
+                                : `Запуск завершился ошибкой. ID: ${run.id}.`}</p>}
                             {run.retryAttemptId && !run.errorCode?.startsWith("artifact_export_") && run.errorCode !== "artifact_format_mismatch" ? (
                               <button
                                 type="button"
@@ -2284,7 +2328,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                 disabled={block || sample || Boolean(p.pending)}
                                 onClick={() => void perform("retry", { attemptId: run.retryAttemptId })}
                               >
-                                Повторить на доступной модели
+                                {run.errorCode === "workflow_phase_invalid" ? "Повторить этап" : "Повторить на доступной модели"}
                               </button>
                             ) : null}
                           </div>
@@ -2503,7 +2547,7 @@ export function App({ user, onLogout }: { user: User; onLogout: () => void }) {
                                     {a.review?.missing.length ? <p>Не хватает: {a.review.missing.map(item => ({ independent_result_review: "независимой проверки этой версии", source_evidence: "подтверждённых источников" }[item] || item)).join("; ")}.</p> : null}
                                   </section> : null}
                                   {a.content || !a.file ? (
-                                    <Document content={a.content} />
+                                    <div className="document"><MessageMarkdown text={a.content} /></div>
                                   ) : (
                                     <p className="note">
                                       Файл «{a.file.name}» не текстовый или слишком

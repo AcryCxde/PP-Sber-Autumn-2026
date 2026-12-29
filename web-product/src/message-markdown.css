@@ -1,0 +1,21 @@
+.message-markdown {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.55;
+  white-space: normal;
+}
+.message-markdown :is(h3, h4, h5, h6) { margin: 1em 0 .45em; line-height: 1.35; }
+.message-markdown :is(p, li) { white-space: pre-line; }
+.message-markdown :is(ul, ol) { margin: .6em 0; padding-inline-start: 1.45em; }
+.message-markdown blockquote { margin: .7em 0; padding-inline-start: 12px; border-left: 3px solid #86a79c; }
+.message-markdown :is(code, pre) { font-family: Consolas, monospace; font-size: .95em; white-space: pre-wrap; }
+.message-markdown pre { margin: .7em 0; padding: 10px 12px; border-radius: 6px; background: #112e3a0c; }
+.message-markdown .markdown-table { overflow-x: auto; margin: .65em 0; }
+.markdown-table table { width: 100%; font: inherit; border-collapse: collapse; }
+.markdown-table :is(th, td) { min-width: 6em; padding: 6px 9px; vertical-align: top; border: 1px solid #c7d7d1; white-space: normal; overflow-wrap: break-word; }
+.markdown-table th { background: #183d540b; }
+.markdown-table th:not([align]) { text-align: left; }
+.message-markdown > :first-child { margin-top: 0; }
+.message-markdown > :last-child { margin-bottom: 0; }
